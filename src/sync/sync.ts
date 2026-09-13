@@ -29,7 +29,6 @@ import {
   type DeviceSessionRecord,
   type ProgressRecord,
 } from '../db';
-import { bodyPages, pageToPercent } from '../engine/device';
 import type { Session } from '../engine/stats';
 import type { RatingRecord } from '../engine/rating';
 import { useLibrary } from '../store/library';
@@ -341,27 +340,7 @@ export async function merge(changes: Changes): Promise<void> {
       continue;
     }
     if (!local || local.updatedAt <= row.updated_at) {
-      const next = rowToDeviceBook(row) as DeviceBookRecord;
-
-      /* `currentLocus` — the exact spot a scan or a library pull stamped on
-         this card — has no column on the wire, and this is a `put`, which
-         replaces the record rather than patching it. So every sync used to
-         quietly destroy it and drop the card back to estimating its position
-         from the page number alone.
-
-         Keeping it is safe exactly when `recomputeBook` would still trust
-         it: while it agrees with the page the incoming row carries. A row
-         that moved the page somewhere else is describing a different place,
-         and a stale exact answer is worse than an honest estimate. */
-      if (local?.currentLocus) {
-        const tolerance = 1 / bodyPages(next) + 0.0005;
-        const agrees =
-          Math.abs(local.currentLocus.percent - pageToPercent(next, next.currentPage)) <=
-          tolerance;
-        if (agrees) next.currentLocus = local.currentLocus;
-      }
-
-      await db.deviceBooks.put(next);
+      await db.deviceBooks.put(rowToDeviceBook(row) as DeviceBookRecord);
     }
   }
 
@@ -518,15 +497,16 @@ async function collect(userId: string, since: number): Promise<Changes> {
           id: stone.uid,
           title: '',
           author: '',
-          pages: 1,
-          start_page: 1,
-          current_page: 0,
           book_id: null,
           link_pinned: false,
           device: null,
           added_at: stone.at,
           finished_at: null,
           hue: 0,
+          locus_spine: null,
+          locus_word: null,
+          locus_percent: null,
+          locus_at: null,
           updated_at: stone.at || now,
           deleted: true,
         });
@@ -539,9 +519,12 @@ async function collect(userId: string, since: number): Promise<Changes> {
           start_at: stone.at,
           end_at: stone.at,
           ms: 0,
-          from_page: 0,
-          to_page: 0,
-          pages: 0,
+          from_spine: null,
+          from_word: null,
+          from_percent: null,
+          to_spine: null,
+          to_word: null,
+          to_percent: null,
           words: 0,
           mirror_uid: null,
           note: null,

@@ -1,4 +1,4 @@
-/* The device shelf: books read on a physical e-reader, the timer you run
+/* The reader shelf: books read on a physical e-reader, the timer you run
    while reading them, and the machinery that folds that reading back into
    the library.
 
@@ -7,12 +7,21 @@
      1. A reader session becomes a library session, so every statistic in
         the app counts the reading you did away from it. One mirrored row
         per logged session, keyed by uid, so editing never duplicates.
-     2. Progress only moves forward. A page count that implies less than
-        the app already knows is still recorded as reading, but it does not
-        rewind where you left off.
+     2. Position comes from a scan and from nothing else. Where the two
+        shelves disagree, the later statement wins — not the further one.
      3. Linking is by exact normalised title, done silently, and pinned the
         moment you touch it by hand — automatic behaviour should never
-        overrule a decision you made deliberately. */
+        overrule a decision you made deliberately.
+
+   Rule 2 used to read "progress only moves forward", which was a defence
+   against a position nobody could trust: derived from a hand-typed page
+   count, it was as likely to be wrong as right, so the safest thing to do
+   with it was to let it move only in the direction that could not lose
+   reading you had done. A scan needs no such defence. It is a deliberate
+   act — you point the camera at the page in front of you — and it is exact,
+   so the honest rule is the simple one: whoever spoke last is right. Which
+   also means turning back to re-read a chapter finally does what it says,
+   instead of being quietly refused as a rewind. */
 
 import { create } from 'zustand';
 import {
@@ -22,16 +31,7 @@ import {
   type DeviceBookRecord,
   type DeviceSessionRecord,
 } from '../db';
-import {
-  bodyPages,
-  clampGeometry,
-  findMatch,
-  pageToPercent,
-  pagesToWords,
-  percentToLocus,
-  percentToPage,
-  type Locus,
-} from '../engine/device';
+import { findMatch, percentToLocus, wordsBetween, type Locus } from '../engine/device';
 import type { Session } from '../engine/stats';
 import { useLibrary } from './library';
 
@@ -53,7 +53,8 @@ export interface TimerState {
   accumulatedMs: number;
   /** when the current run began; null while paused */
   runningSince: number | null;
-  fromPage: number;
+  /** where the book stood when the timer started, if it stood anywhere */
+  from?: Locus;
 }
 
 export const elapsedOf = (t: TimerState | null, now = Date.now()): number =>
@@ -71,8 +72,7 @@ interface DeviceState {
 
   load(): Promise<void>;
   addBook(
-    input: Pick<DeviceBookRecord, 'title' | 'author' | 'pages'> &
-      Partial<DeviceBookRecord>
+    input: Pick<DeviceBookRecord, 'title' | 'author'> & Partial<DeviceBookRecord>
   ): Promise<string>;
   updateBook(id: string, patch: Partial<DeviceBookRecord>): Promise<void>;
   removeBook(id: string): Promise<void>;
@@ -83,31 +83,33 @@ interface DeviceState {
   /** redo the whole library↔shelf reconciliation by hand */
   reconcile(): Promise<{ linked: number; moved: number }>;
 
-  start(deviceBookId: string, fromPage?: number): Promise<void>;
+  /** say where you are, from a scan. The one way a position is ever set. */
+  setPosition(id: string, locus: Locus): Promise<void>;
+
+  start(deviceBookId: string): Promise<void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   discard(): Promise<void>;
-  /** `toLocus`, when given, is an exact scan match — more precise than the
-      page number, which is then derived from it rather than typed */
-  finish(toPage: number, note?: string, toLocus?: Locus): Promise<void>;
+  /** `to` is the scan that ended the session; without one the session is
+      time only, which is a real and common thing for it to be */
+  finish(to?: Locus, note?: string): Promise<void>;
 
   /** backfill a session you forgot to time */
   logManual(input: {
     deviceBookId: string;
     start: number;
     ms: number;
-    fromPage: number;
-    toPage: number;
-    toLocus?: Locus;
+    from?: Locus;
+    to?: Locus;
     note?: string;
   }): Promise<void>;
   removeSession(id: number): Promise<void>;
   clearReceipt(): void;
 
-  /** push the library's own reading position into any linked reader book,
-      forward-only — the other half of `recomputeBook`, which pushes the
-      other way. Called from the library store as you read in the app. */
-  pullFromLibrary(bookId: string, locus: Locus): Promise<void>;
+  /** push the library's own reading position into any linked reader card.
+      Called from the library store as you read in the app; later statement
+      wins, same rule as the push in the other direction. */
+  pullFromLibrary(bookId: string, locus: Locus, at: number): Promise<void>;
 }
 
 export const useDevice = create<DeviceState>((set, get) => ({
@@ -138,35 +140,22 @@ export const useDevice = create<DeviceState>((set, get) => ({
       id,
       title: input.title.trim(),
       author: (input.author ?? '').trim(),
-      ...clampGeometry({
-        pages: input.pages,
-        startPage: input.startPage ?? 1,
-        currentPage: input.currentPage ?? 0,
-      }),
       device: input.device?.trim() || undefined,
       addedAt: now,
       updatedAt: now,
       hue: Math.floor(Math.random() * 360),
     };
 
-    // link on the way in, so the first session already knows where to land
+    // link on the way in, so the first scan already knows what to search
     const match = findMatch(record, libraryCandidates());
     if (match) record.bookId = match;
 
     await db.deviceBooks.put(record);
 
-    /* Both directions, in the order that makes each one correct.
-
-       You do not add a reader card for a book you have never opened. The
-       usual reason to add one is that you have been reading it *in the app*
-       and are now carrying on with it on paper — so the card starts where
-       the app left off, not at page zero, which is what it used to do and
-       which made the whole shelf look like it had lost your place. A page
-       typed in on the way is further along than the app whenever it is
-       further along, and `adoptPosition` is forward-only, so it wins.
-
-       Then the push the other way, because the card may be the one that is
-       ahead. */
+    /* You do not add a card for a book you have never opened — the usual
+       reason is that you have been reading it in the app and are carrying on
+       with it on paper. So it starts where the app left off, and the first
+       scan replaces that with something measured. */
     if (record.bookId) {
       await adoptPosition(record);
       await recomputeBook(id);
@@ -181,58 +170,29 @@ export const useDevice = create<DeviceState>((set, get) => ({
     const prev = await db.deviceBooks.get(id);
     if (!prev) return;
 
-    const geometry =
-      patch.pages != null || patch.startPage != null || patch.currentPage != null;
+    await db.deviceBooks.update(id, { ...patch, updatedAt: Date.now() });
 
-    const next: Partial<DeviceBookRecord> = { ...patch, updatedAt: Date.now() };
-    /* Re-clamp the whole triple, not just the field that was touched:
-       halving the page count can put the current page past the end without
-       anyone typing a current page at all. */
-    if (geometry) {
-      Object.assign(
-        next,
-        clampGeometry({
-          pages: patch.pages ?? prev.pages,
-          startPage: patch.startPage ?? prev.startPage,
-          currentPage: patch.currentPage ?? prev.currentPage,
-        })
-      );
-    }
-
-    /* A correction is not reading, and this is the distinction the shelf was
-       missing.
-
-       `recomputeBook` moves the library position forward only, which is
-       right for a session: reading thirty pages on the Kindle should never
-       rewind where the app thinks you are. But the numbers those pages are
-       measured against are typed in by hand and *get corrected*, and under a
-       forward-only rule a correction can only ever be applied when it
-       happens to make the number bigger. Tell the app a 300-page paperback
-       is really 400 pages and page 200 stops being two thirds and becomes a
-       half — and the library kept the two thirds, for ever, because two
-       thirds is further. Worse, the push back the other way then dragged the
-       card itself from page 200 to page 267 to match a figure that was only
-       ever derived from the count you had just disowned.
-
-       So a geometry change carries what the position looked like *before*
-       it. If the library is still sitting on that figure, the library is
-       holding this card's own arithmetic and the card is entitled to redo
-       it in either direction. If it has moved on since — you read further in
-       the app — it is not ours to rewrite, and forward-only still holds. */
-    const rebase = geometry
-      ? {
-          percent: pageToPercent(prev, prev.currentPage),
-          tolerance: 1 / bodyPages(prev) + 0.0005,
-        }
-      : undefined;
-
-    await db.deviceBooks.update(id, next);
-
-    if (geometry || patch.bookId !== undefined) {
-      await recomputeBook(id, rebase && { rebase });
+    /* Only a link or a position can change what the library should think.
+       Everything else on a card — its title, which device it lives on — is
+       a label, and relabelling something is not news about where you are. */
+    if (patch.bookId !== undefined || patch.locus !== undefined) {
+      await recomputeBook(id);
       await useLibrary.getState().load();
     }
     await get().load();
+    changed();
+  },
+
+  async setPosition(id, locus) {
+    await db.deviceBooks.update(id, {
+      locus,
+      locusAt: Date.now(),
+      updatedAt: Date.now(),
+      ...(locus.percent >= FINISHED ? { finishedAt: Date.now() } : {}),
+    });
+    await recomputeBook(id);
+    await get().load();
+    await useLibrary.getState().load();
     changed();
   },
 
@@ -283,19 +243,14 @@ export const useDevice = create<DeviceState>((set, get) => ({
    * Everything the automatic reconciliation does, on demand.
    *
    * The two shelves keep each other up to date at the moments where it is
-   * obvious they should: a session is logged, a page is corrected, a chapter
-   * is read in the app. That covers the cases anyone thought of. It does not
-   * cover a book imported on one device and a reader card added on another,
-   * a sync that landed while a sheet was open, or any of the ways two
-   * devices and one account get out of step — and when it doesn't, the only
-   * repair available was to edit a page number to no purpose just to make
-   * something recompute.
+   * obvious they should: a scan is taken, a session is logged, a chapter is
+   * read in the app. That covers the cases anyone thought of. It does not
+   * cover a book imported on one device and a card added on another, or a
+   * sync that landed while a sheet was open — and when it doesn't, there is
+   * otherwise nothing to press.
    *
-   * So: match every unlinked card, then push both directions for every
-   * linked one. Forward-only, deliberately — this is a catch-up, not a
-   * correction, and it is never the right moment to move anybody backwards.
-   * Safe to run at any time and safe to run twice, because every step it
-   * takes is one the app would have taken itself.
+   * Safe to run at any time and safe to run twice: every step it takes is
+   * one the app would have taken itself.
    */
   async reconcile() {
     const linked = await get().autoLink();
@@ -316,7 +271,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
 
   /* ── timer ───────────────────────────────────────────────────── */
 
-  async start(deviceBookId, fromPage) {
+  async start(deviceBookId) {
     const book = get().books.find((b) => b.id === deviceBookId);
     const now = Date.now();
     const timer: TimerState = {
@@ -324,10 +279,11 @@ export const useDevice = create<DeviceState>((set, get) => ({
       startedAt: now,
       accumulatedMs: 0,
       runningSince: now,
-      /* `||`, not `??`: a current page of 0 means the book has not been
-         started, and starting the timer on a book whose body begins at page
-         17 must not credit you with the sixteen pages of front matter. */
-      fromPage: fromPage ?? (book?.currentPage || Math.max(0, (book?.startPage ?? 1) - 1)),
+      /* Where the book stands *now*, captured rather than looked up at the
+         end: a session measures the distance you covered during it, and if
+         another device moves the card while you are reading, the distance
+         is still the one you actually read. */
+      from: book?.locus,
     };
     await writeTimer(timer);
     set({ timer, lastSync: null });
@@ -336,11 +292,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
   async pause() {
     const t = get().timer;
     if (!t?.runningSince) return;
-    const paused: TimerState = {
-      ...t,
-      accumulatedMs: elapsedOf(t),
-      runningSince: null,
-    };
+    const paused: TimerState = { ...t, accumulatedMs: elapsedOf(t), runningSince: null };
     await writeTimer(paused);
     set({ timer: paused });
   },
@@ -358,7 +310,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
     set({ timer: null });
   },
 
-  async finish(toPage, note, toLocus) {
+  async finish(to, note) {
     const t = get().timer;
     if (!t) return;
     const ms = elapsedOf(t);
@@ -368,29 +320,17 @@ export const useDevice = create<DeviceState>((set, get) => ({
       deviceBookId: t.deviceBookId,
       start: t.startedAt,
       ms,
-      fromPage: t.fromPage,
-      toPage,
-      toLocus,
+      from: t.from,
+      to,
       note,
     });
   },
 
   /* ── recording ───────────────────────────────────────────────── */
 
-  async logManual({ deviceBookId, start, ms, fromPage, toPage, toLocus, note }) {
+  async logManual({ deviceBookId, start, ms, from, to, note }) {
     const book = await db.deviceBooks.get(deviceBookId);
     if (!book) return;
-
-    /* Clamped against the book at both ends. An unclamped `from` past the
-       last page — which a page-count correction can leave behind in a timer
-       that was already running — made `to - from` negative, and a session of
-       minus two hundred pages then travelled all the way into the totals. */
-    const from = Math.min(book.pages, Math.max(0, Math.round(fromPage)));
-    /* a scan match is the real stopping point; the typed page number is
-       only ever a fallback for it, so when both are present the locus wins */
-    const rawTo = toLocus ? percentToPage(book, toLocus.percent) : Math.round(toPage);
-    const to = Math.min(book.pages, Math.max(from, rawTo));
-    const pages = to - from;
 
     const record: DeviceSessionRecord = {
       uid: uid(),
@@ -398,26 +338,29 @@ export const useDevice = create<DeviceState>((set, get) => ({
       start,
       end: start + Math.max(0, ms),
       ms: Math.max(0, Math.round(ms)),
-      fromPage: from,
-      toPage: to,
-      pages,
+      ...(from ? { from } : {}),
+      ...(to ? { to } : {}),
       words: 0, // filled by the reconciler, which knows the linked book
       note: note?.trim() || undefined,
       updatedAt: Date.now(),
-      ...(toLocus
-        ? { toSpineIndex: toLocus.spineIndex, toWordIndex: toLocus.wordIndex, toPercent: toLocus.percent }
-        : {}),
     };
     await db.deviceSessions.add(record);
 
-    /* the page you reached is the book's position now — this is the number
-       the whole feature exists to move */
-    if (to > book.currentPage) {
+    /* The scan that ended the session is a statement of where you are, and
+       is treated like any other: latest wins.
+
+       Latest by *when the reading happened*, not by when you typed it in.
+       A session backfilled this evening for last Tuesday says where you were
+       last Tuesday, and must not displace a scan you took this morning —
+       which it would if the stamp were `Date.now()`. Clamped so that a
+       mistyped date in the future cannot win for ever. */
+    const statedAt = Math.min(record.end, Date.now());
+    if (to && (book.locusAt ?? 0) <= statedAt) {
       await db.deviceBooks.update(deviceBookId, {
-        currentPage: to,
-        updatedAt: Date.now(),
-        ...(toLocus ? { currentLocus: toLocus } : {}),
-        ...(to >= book.pages ? { finishedAt: Date.now() } : {}),
+        locus: to,
+        locusAt: statedAt,
+        updatedAt: record.updatedAt,
+        ...(to.percent >= FINISHED ? { finishedAt: Date.now() } : {}),
       });
     }
 
@@ -435,12 +378,12 @@ export const useDevice = create<DeviceState>((set, get) => ({
     changed();
   },
 
-  async pullFromLibrary(bookId, locus) {
+  async pullFromLibrary(bookId, locus, at) {
     const linked = await db.deviceBooks.where('bookId').equals(bookId).toArray();
     if (!linked.length) return;
 
     let moved = false;
-    for (const book of linked) moved = (await carryForward(book, locus)) || moved;
+    for (const book of linked) moved = (await carryOver(book, locus, at)) || moved;
     if (moved) {
       await get().load();
       changed();
@@ -476,40 +419,14 @@ export const useDevice = create<DeviceState>((set, get) => ({
 
 /* ── helpers ───────────────────────────────────────────────────── */
 
+/** Close enough to the end to call it finished. A scan lands on a word, and
+    the last few hundred words of a novel are acknowledgements as often as
+    they are the last paragraph. */
+const FINISHED = 0.985;
+
 async function writeTimer(t: TimerState | null): Promise<void> {
   if (t) await db.settings.put({ key: TIMER_KEY, value: t });
   else await db.settings.delete(TIMER_KEY);
-}
-
-/**
- * Move a reader card to a library position, forward only.
- *
- * The same rule as `recomputeBook`'s push in the other direction, and for
- * the same reason: two halves of one habit, each free to be the one that is
- * ahead, neither allowed to rewind the other.
- */
-async function carryForward(book: DeviceBookRecord, locus: Locus): Promise<boolean> {
-  const target = percentToPage(book, locus.percent);
-  if (target <= book.currentPage) return false;
-  await db.deviceBooks.update(book.id, {
-    currentPage: target,
-    currentLocus: locus,
-    updatedAt: Date.now(),
-    ...(target >= book.pages ? { finishedAt: Date.now() } : {}),
-  });
-  return true;
-}
-
-/** Start a newly linked card wherever the app had already got to. */
-async function adoptPosition(book: DeviceBookRecord): Promise<boolean> {
-  if (!book.bookId) return false;
-  const p = await db.progress.get(book.bookId);
-  if (!p) return false;
-  return carryForward(book, {
-    spineIndex: p.spineIndex,
-    wordIndex: p.wordIndex,
-    percent: p.percent,
-  });
 }
 
 const libraryCandidates = () =>
@@ -519,46 +436,71 @@ const libraryCandidates = () =>
     author: b.meta.author ?? '',
   }));
 
+/**
+ * Put a library position onto a card, if it is the later of the two.
+ *
+ * The mirror of `recomputeBook`'s push in the other direction, and the same
+ * rule: both shelves may speak, and the one that spoke last is believed.
+ */
+async function carryOver(book: DeviceBookRecord, locus: Locus, at: number): Promise<boolean> {
+  if (at <= (book.locusAt ?? 0)) return false;
+  if (book.locus && Math.abs(book.locus.percent - locus.percent) < 0.0005) return false;
+  await db.deviceBooks.update(book.id, {
+    locus,
+    locusAt: at,
+    updatedAt: Date.now(),
+    ...(locus.percent >= FINISHED ? { finishedAt: Date.now() } : {}),
+  });
+  return true;
+}
+
+/** Start a newly linked card wherever the app had already got to. */
+async function adoptPosition(book: DeviceBookRecord): Promise<boolean> {
+  if (!book.bookId) return false;
+  const p = await db.progress.get(book.bookId);
+  if (!p) return false;
+  return carryOver(
+    book,
+    { spineIndex: p.spineIndex, wordIndex: p.wordIndex, percent: p.percent },
+    p.updatedAt
+  );
+}
+
 export interface Receipt {
   /** library percent before this reconciliation */
   before: number;
   after: number;
-  /** false when the app was already further along and kept its place */
+  /** false when the library already knew, and kept its place */
   moved: boolean;
 }
 
-/** What the library position looked like under the geometry we just
-    replaced, and how close a figure counts as being that one. See the long
-    note in `updateBook` — this is the evidence that lets a correction move
-    the position down as well as up. */
-export interface Rebase {
-  percent: number;
-  tolerance: number;
-}
-
 /**
- * Rebuild everything derived from one reader book: the word value of each
+ * Rebuild everything derived from one reader card: the word value of each
  * session, its mirror in the library's history, and the reading position.
  *
  * Written as a full recompute rather than an incremental update because the
- * inputs are editable — page counts get corrected, links get changed — and
- * a derivation you can re-run from scratch can never drift out of step with
+ * inputs are editable — links get changed, sessions get deleted — and a
+ * derivation you can re-run from scratch can never drift out of step with
  * what it was derived from.
  */
-export async function recomputeBook(
-  deviceBookId: string,
-  opts?: { rebase?: Rebase }
-): Promise<Receipt | null> {
+export async function recomputeBook(deviceBookId: string): Promise<Receipt | null> {
   const book = await db.deviceBooks.get(deviceBookId);
   if (!book) return null;
 
   const sessions = await db.deviceSessions.where('deviceBookId').equals(deviceBookId).toArray();
   const linked = book.bookId ? await db.books.get(book.bookId) : undefined;
-  const totalWords = linked?.totalWords;
+  const totalWords = linked?.totalWords ?? 0;
 
-  /* 1 ─ word value of each session, and its mirror in library history */
+  /* 1 ─ word value of each session, and its mirror in library history.
+
+     Measured, not estimated. The distance between two scans is a count of
+     real words, where the old page arithmetic could only ever multiply a
+     guessed page span by a guessed words-per-page. A session with no scan at
+     either end is worth no words at all, and that is the honest answer
+     rather than a gap to fill in: the time still counts everywhere time is
+     counted. */
   for (const s of sessions) {
-    const words = pagesToWords(book, s.pages, totalWords);
+    const words = wordsBetween(totalWords, s.from, s.to);
     const mirror: Session = {
       uid: s.mirrorUid ?? s.uid ?? newUid(),
       bookId: book.bookId ?? '',
@@ -566,7 +508,6 @@ export async function recomputeBook(
       end: s.end,
       ms: s.ms,
       words,
-      pages: s.pages,
       pacedMs: 0,
       source: 'device',
     };
@@ -583,65 +524,51 @@ export async function recomputeBook(
     if (!book.bookId) {
       /* unlinked: the session is real reading and belongs in your totals,
          but it has no book to attach to. Keep it under a stable synthetic
-         id so time, streaks and words all still count. */
+         id so time and streaks still count. */
       mirror.bookId = `device:${book.id}`;
     }
     if (existing?.id != null) await db.sessions.update(existing.id, mirror);
     else await db.sessions.add(mirror);
   }
 
-  /* 2 ─ position, forward only */
-  if (!book.bookId || !linked) return null;
+  /* 2 ─ position */
+  if (!book.bookId || !linked || !book.locus) return null;
 
-  const pageDerivedPercent = pageToPercent(book, book.currentPage);
-
-  /* `currentLocus` is an exact stamp — a scan match, or a position pulled
-     straight from the library — but it is only trusted while it still
-     agrees with `currentPage`. A page typed by hand afterwards, or a page
-     count correction, moves `currentPage` without touching the locus, and
-     from then on the two disagree by more than a page's worth: proof the
-     locus is stale, so falling back to the page-based estimate is what
-     keeps a mistyped page from landing on an old, now-wrong, exact spot. */
-  const tolerance = 1 / bodyPages(book) + 0.0005;
-  const trustedLocus =
-    book.currentLocus && Math.abs(book.currentLocus.percent - pageDerivedPercent) <= tolerance
-      ? book.currentLocus
-      : null;
-
-  const percent = trustedLocus?.percent ?? pageDerivedPercent;
   const current = await db.progress.get(book.bookId);
   const before = current?.percent ?? 0;
 
-  /* Nothing to say. Checked first, so a correction that happens to land
-     where the library already was is not reported as having moved it. */
-  if (Math.abs(percent - before) <= 0.0005) {
+  /* Whoever spoke last. `locusAt` is the moment the scan was taken (or the
+     moment a library position was carried over), `progress.updatedAt` the
+     moment the app last moved — so this compares two statements about where
+     you are, not two claims about how far. Equal stamps leave the library
+     alone: the app is where the reading happens, and a tie is not news. */
+  if (current && current.updatedAt >= (book.locusAt ?? 0)) {
+    return { before, after: before, moved: false };
+  }
+  if (Math.abs(book.locus.percent - before) <= 0.0005) {
     return { before, after: before, moved: false };
   }
 
-  /* Backwards is allowed only when the figure we would be overwriting is
-     the one this card put there under the numbers it has just disowned.
-     Otherwise the app has read past it since, and forward-only stands. */
-  const ours =
-    opts?.rebase != null &&
-    Math.abs(before - opts.rebase.percent) <= opts.rebase.tolerance;
+  /* The scan's own chapter and word when it has them, which it does whenever
+     it came from `locatePassage`; a position carried over from a migrated
+     page count knows only its fraction, so place it in the spine. */
+  const locus =
+    book.locus.spineIndex > 0 || book.locus.wordIndex > 0
+      ? book.locus
+      : percentToLocus(linked.spine, book.locus.percent);
 
-  if (percent < before && !ours) {
-    return { before, after: before, moved: false };
-  }
-
-  const locus = trustedLocus ?? percentToLocus(linked.spine, percent);
   await db.progress.put({
     bookId: book.bookId,
     spineIndex: locus.spineIndex,
     wordIndex: locus.wordIndex,
-    percent,
-    updatedAt: Date.now(),
+    percent: book.locus.percent,
+    updatedAt: book.locusAt ?? Date.now(),
   });
 
-  if (percent >= 0.985 && !linked.finishedAt) {
+  if (book.locus.percent >= FINISHED && !linked.finishedAt) {
     const at = Date.now();
     await db.books.update(linked.id, { finishedAt: at, updatedAt: at });
   }
 
-  return { before, after: percent, moved: true };
+  return { before, after: book.locus.percent, moved: true };
 }

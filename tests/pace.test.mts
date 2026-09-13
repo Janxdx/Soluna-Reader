@@ -27,7 +27,6 @@ const session = (
   end: Date.now() - daysAgo * DAY + minutes * 60_000,
   ms: minutes * 60_000,
   words: minutes * wordsPerMinute,
-  pages: minutes,
   pacedMs: 0,
 });
 

@@ -202,6 +202,10 @@ create index if not exists read_sessions_seq_idx on read_sessions (user_id, row_
 create index if not exists read_sessions_start_idx on read_sessions (user_id, start_at);
 
 -- ── device books ───────────────────────────────────────────────────
+-- Superseded by reader_books / reader_sessions below, and kept only so a
+-- client build from before the change can still sync rather than take a 500
+-- on a missing table. Nothing reads or writes them any more; drop them once
+-- every device has been updated.
 create table if not exists device_books (
   user_id      text    not null references users(id) on delete cascade,
   id           text    not null,
@@ -224,7 +228,6 @@ create table if not exists device_books (
 
 create index if not exists device_books_seq_idx on device_books (user_id, row_seq);
 
--- ── device sessions ────────────────────────────────────────────────
 create table if not exists device_sessions (
   user_id        text    not null references users(id) on delete cascade,
   uid            text    not null,
@@ -245,6 +248,68 @@ create table if not exists device_sessions (
 );
 
 create index if not exists device_sessions_seq_idx on device_sessions (user_id, row_seq);
+
+-- ── the reader shelf ───────────────────────────────────────────────
+--
+-- New tables rather than new columns on the two above, and the reason is
+-- this file's own promise: every statement in it is idempotent, and SQLite
+-- has no `alter table ... add column if not exists`. A table can be added
+-- safely for ever; a column cannot be added even once without the next
+-- deploy failing on it. So the shape that replaced page numbers with scan
+-- positions arrives as `reader_books` and `reader_sessions`, and each
+-- client migrates its own local copy (Dexie v7) and pushes it here.
+--
+-- The position is four nullable columns rather than one JSON blob so that a
+-- future query can ask about it — "which books am I half way through" is a
+-- reasonable thing to want, and it is not reasonable to have to parse every
+-- row to answer it. They are null together: a card that has never been
+-- scanned has no position, which is a real state and not zero.
+create table if not exists reader_books (
+  user_id       text    not null references users(id) on delete cascade,
+  id            text    not null,
+  title         text    not null default '',
+  author        text    not null default '',
+  book_id       text,
+  link_pinned   integer not null default 0,
+  device        text,
+  added_at      integer not null default 0,
+  finished_at   integer,
+  hue           integer not null default 0,
+  locus_spine   integer,
+  locus_word    integer,
+  locus_percent real,
+  locus_at      integer,
+  updated_at    integer not null default 0,
+  deleted       integer not null default 0,
+  row_seq       integer not null default 0,
+  primary key (user_id, id)
+);
+
+create index if not exists reader_books_seq_idx on reader_books (user_id, row_seq);
+
+create table if not exists reader_sessions (
+  user_id        text    not null references users(id) on delete cascade,
+  uid            text    not null,
+  reader_book_id text    not null,
+  start_at       integer not null,
+  end_at         integer not null,
+  ms             integer not null default 0,
+  from_spine     integer,
+  from_word      integer,
+  from_percent   real,
+  to_spine       integer,
+  to_word        integer,
+  to_percent     real,
+  words          integer not null default 0,
+  mirror_uid     text,
+  note           text,
+  updated_at     integer not null default 0,
+  deleted        integer not null default 0,
+  row_seq        integer not null default 0,
+  primary key (user_id, uid)
+);
+
+create index if not exists reader_sessions_seq_idx on reader_sessions (user_id, row_seq);
 create index if not exists device_sessions_book_idx on device_sessions (user_id, device_book_id);
 
 -- ── bookmarks ──────────────────────────────────────────────────────

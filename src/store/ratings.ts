@@ -20,7 +20,6 @@
 import { create } from 'zustand';
 import { db, deleteRating, newUid } from '../db';
 import {
-  WORDS_PER_PAGE,
   clampScore,
   type AxisKey,
   type MoodKey,
@@ -193,15 +192,19 @@ export function rateableBooks(): Rateable[] {
   for (const d of device) {
     // a linked reader book is the same book — don't offer it twice
     if (d.bookId && books.some((b) => b.id === d.bookId)) continue;
-    const body = Math.max(1, d.pages - d.startPage + 1);
+    /* `words` is left out rather than guessed. It used to be the card's page
+       count times an assumed words-per-page, which the shelf then drew as a
+       book's thickness — a made-up number rendered as a measurement. A card
+       that is not linked to anything in the library has no length anyone
+       knows, and the shelf already has a way of drawing a book whose length
+       it does not know. */
     out.push({
       key: `d:${d.id}`,
       deviceBookId: d.id,
       title: d.title,
       author: d.author,
-      words: body * WORDS_PER_PAGE,
       finished: Boolean(d.finishedAt),
-      percent: Math.min(1, Math.max(0, (d.currentPage - d.startPage + 1) / body)),
+      percent: d.locus?.percent ?? 0,
     });
   }
 
@@ -295,11 +298,9 @@ export function statsFor(bookId?: string, deviceBookId?: string): BookProgressSt
        linked bookId instead, but `rateableBooks()` never hands out a
        `deviceBookId` for a linked book, so that case doesn't reach here. */
     const sessions = lib.sessions.filter((s) => s.bookId === `device:${deviceBookId}`);
-    const bodyPages = Math.max(1, book.pages - book.startPage + 1);
-    const percent = Math.min(1, Math.max(0, (book.currentPage - book.startPage + 1) / bodyPages));
     return {
       present: true,
-      percent,
+      percent: book.locus?.percent ?? 0,
       finished: Boolean(book.finishedAt),
       finishedAt: book.finishedAt ?? null,
       ...fromSessions(sessions, book.addedAt),

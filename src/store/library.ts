@@ -146,11 +146,11 @@ export const useLibrary = create<LibraryState>((set, get) => ({
        closes the same loop from the other side rather than opening a new
        kind of coupling — safe as a static import because both sides only
        reach for `getState()` inside action bodies, never at module load. */
-    void useDevice.getState().pullFromLibrary(p.bookId, {
-      spineIndex: p.spineIndex,
-      wordIndex: p.wordIndex,
-      percent: p.percent,
-    });
+    void useDevice.getState().pullFromLibrary(
+      p.bookId,
+      { spineIndex: p.spineIndex, wordIndex: p.wordIndex, percent: p.percent },
+      p.updatedAt
+    );
   },
 
   async recordSession(s) {

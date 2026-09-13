@@ -1,9 +1,23 @@
-/* The device shelf.
+/* The reader shelf.
 
-   A second library for books you read on an e-ink reader, where the only
-   things this app can know are the ones you tell it: how long the book is,
-   how long you read, and what page you stopped on. Everything else on this
-   screen is derived from those three numbers. */
+   A second library for books you read on an e-ink reader or on paper. It
+   used to ask you for three numbers — how long the book is, where the body
+   starts, what page you stopped on — and derive everything on this screen
+   from them. It asks for none of them now. You point the camera at the page
+   in front of you, `engine/passage.ts` finds those words in the book, and
+   the position that comes back is a place rather than a proportion.
+
+   What that changes here is mostly subtraction. There are no page fields in
+   the add sheet or the edit sheet, no page numbers on the cards, no
+   words-per-page density, and no pace in pages an hour — all of which were
+   arithmetic on numbers nobody could check. What is left is what is either
+   measured or told: the time you read, the words between two scans, and how
+   far through you are.
+
+   The one thing it adds is a state this screen has to be honest about. A
+   card that is not linked to a book in your library has no text to match a
+   scan against, so it can measure time and nothing else. That is said
+   plainly wherever it applies rather than papered over with an estimate. */
 
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { elapsedOf, useDevice } from '../store/device';
@@ -25,16 +39,8 @@ import {
 } from './Icons';
 import { ScanPanel } from './ScanSheet';
 import { formatCount, formatDuration, formatEta, relativeDate, wpm } from '../engine/stats';
-import {
-  pageToPercent,
-  pagesPerHour,
-  pagesToWords,
-  percentToPage,
-  remaining,
-  wordsPerPage,
-  type Locus,
-} from '../engine/device';
-import type { BookRecord, DeviceBookRecord } from '../db';
+import { remaining, wordsBetween, type Locus } from '../engine/device';
+import type { BookRecord, DeviceBookRecord, DeviceSessionRecord } from '../db';
 
 /* ── small pieces ─────────────────────────────────────────────────── */
 
@@ -52,6 +58,15 @@ const dateInput = (t: number): string => {
   return d.toISOString().slice(0, 16);
 };
 const d0 = (t: number) => new Date(t).getTimezoneOffset() * 60_000;
+
+/** A position, as a sentence. The only unit this screen speaks in now. */
+const pct = (l: Locus | undefined): string =>
+  l ? `${Math.round(l.percent * 100)}%` : 'not scanned yet';
+
+/** Whether a card can be scanned at all: the match runs against the EPUB's
+    own words, so it needs the EPUB to be linked and on this device. */
+const scannable = (linked: BookRecord | null | undefined): linked is BookRecord =>
+  !!linked && !linked.fileMissing;
 
 function Field({
   label,
@@ -96,6 +111,20 @@ function DeviceCover({ book }: { book: DeviceBookRecord }) {
   );
 }
 
+/** The line under a card, and the reason it is three different lines: an
+    unlinked card genuinely cannot say how much is left, and saying so is
+    better than the confident nonsense a guessed length used to produce. */
+function leftToRead(
+  left: ReturnType<typeof remaining>,
+  linked: boolean,
+  positioned: boolean
+): string {
+  if (!linked) return 'time only — not in your library';
+  if (!positioned) return 'scan a page to place it';
+  if (left.ms != null) return `${formatEta(left.ms)} left`;
+  return `${formatCount(left.words)} words left`;
+}
+
 /* ── screen ───────────────────────────────────────────────────────── */
 
 export function Device() {
@@ -119,20 +148,21 @@ export function Device() {
     removeSession,
     clearReceipt,
     reconcile,
+    setPosition,
   } = useDevice();
   const library = useLibrary((s) => s.books);
   const progress = useLibrary((s) => s.progress);
   const covers = useLibrary((s) => s.covers);
 
   const [adding, setAdding] = useState(false);
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const [finishing, setFinishing] = useState(false);
+  const [, tick] = useState(0);
   /* null while idle, then the sentence describing what the last manual
      reconciliation actually did — including when the answer is "nothing",
      which is the one the button most needs to be able to say */
   const [reconciled, setReconciled] = useState<string | null>(null);
   const [reconciling, setReconciling] = useState(false);
-  const [detailId, setDetailId] = useState<string | null>(null);
-  const [finishing, setFinishing] = useState(false);
-  const [, tick] = useState(0);
 
   useEffect(() => {
     if (!loaded) void load();
@@ -164,7 +194,7 @@ export function Device() {
       const parts: string[] = [];
       if (linked) parts.push(`${linked} ${linked === 1 ? 'book' : 'books'} linked`);
       if (moved) parts.push(`${moved} ${moved === 1 ? 'position' : 'positions'} caught up`);
-      setReconciled(parts.length ? parts.join(' \u00b7 ') : 'Already in step with your library.');
+      setReconciled(parts.length ? parts.join(' · ') : 'Already in step with your library.');
       /* and, if this account syncs, ask the server too — the shelf being out
          of date with the library and the device being out of date with the
          account look identical from here, and the button should fix both */
@@ -175,15 +205,17 @@ export function Device() {
   };
 
   const byBook = useMemo(() => {
-    const map: Record<string, typeof sessions> = {};
+    const map: Record<string, DeviceSessionRecord[]> = {};
     for (const s of sessions) (map[s.deviceBookId] ??= []).push(s);
     return map;
   }, [sessions]);
 
   const totalMs = sessions.reduce((a, s) => a + s.ms, 0);
-  const totalPages = sessions.reduce((a, s) => a + s.pages, 0);
+  const totalWords = sessions.reduce((a, s) => a + s.words, 0);
   const timerBook = books.find((b) => b.id === timer?.deviceBookId) ?? null;
   const detail = books.find((b) => b.id === detailId) ?? null;
+  const linkedOf = (b: DeviceBookRecord | null) =>
+    (b?.bookId && library.find((x) => x.id === b.bookId)) || null;
 
   return (
     <div className="scroller">
@@ -198,7 +230,7 @@ export function Device() {
             </h1>
             {books.length > 0 && (
               <p className="muted" style={{ fontSize: 13, marginTop: 8 }}>
-                {totalPages.toLocaleString()} pages across {sessions.length}{' '}
+                {formatCount(totalWords)} words across {sessions.length}{' '}
                 {sessions.length === 1 ? 'session' : 'sessions'} · counted in your statistics
               </p>
             )}
@@ -210,7 +242,7 @@ export function Device() {
               disabled={reconciling}
               title="Re-link reader books to your library and carry both sides' positions across"
             >
-              <IconSync size={16} /> {reconciling ? 'Syncing\u2026' : 'Sync with library'}
+              <IconSync size={16} /> {reconciling ? 'Syncing…' : 'Sync with library'}
             </button>
             <button className="btn primary" onClick={() => setAdding(true)}>
               <IconPlus size={17} /> Track a book
@@ -228,15 +260,14 @@ export function Device() {
         {timer && timerBook && (
           <div className="timer-card">
             <div className="timer-meta">
-              <div className="eyebrow">
-                {timer.runningSince ? 'Reading now' : 'Paused'}
-              </div>
+              <div className="eyebrow">{timer.runningSince ? 'Reading now' : 'Paused'}</div>
               <h2 className="display" style={{ fontSize: 'clamp(19px,2.4vw,25px)', marginTop: 6 }}>
                 {timerBook.title}
               </h2>
               <p className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>
-                from page {timer.fromPage + 1} · {timerBook.pages - timer.fromPage} pages
-                left in the book
+                {timer.from
+                  ? `started at ${pct(timer.from)} · scan the page you stop on`
+                  : 'scan the page you stop on to place it'}
               </p>
             </div>
 
@@ -271,21 +302,20 @@ export function Device() {
               Reading somewhere else
             </p>
             <p style={{ fontSize: 13, marginTop: 8, maxWidth: 460, marginInline: 'auto' }}>
-              Add a book you're reading on your e-reader with its page count. Time a
-              session, enter the page you stopped on, and it lands in your statistics —
-              and in the same book here, if you have it.
+              Add a book you're reading on your e-reader or on paper. Time a session,
+              scan the line you stopped on, and it lands in your statistics — and at the
+              same place in the same book here, if you have it.
             </p>
           </div>
         ) : (
           <div className="shelf">
             {books.map((b, i) => {
               const own = byBook[b.id] ?? [];
-              const percent = pageToPercent(b, b.currentPage);
-              const linked = library.find((x) => x.id === b.bookId);
+              const linked = linkedOf(b);
               /* Same projection the book's own sheet shows, on the shelf
                  itself: how long is left is the thing you want to know
                  while choosing what to pick up, not after opening it. */
-              const left = remaining(b, b.currentPage, own);
+              const left = remaining(linked?.totalWords, b.locus?.percent ?? 0, own);
               return (
                 <div
                   key={b.id}
@@ -310,16 +340,12 @@ export function Device() {
                     </div>
                     <div className="meta">
                       <div className="t">{b.title}</div>
-                      <div className="a">
-                        p. {b.currentPage || b.startPage} / {b.pages}
-                      </div>
+                      <div className="a">{b.locus ? `${pct(b.locus)} through` : 'no position yet'}</div>
                       <div className="progress-rail">
-                        <i style={{ width: `${percent * 100}%` }} />
+                        <i style={{ width: `${(b.locus?.percent ?? 0) * 100}%` }} />
                       </div>
                       <div className="a" style={{ marginTop: 4 }}>
-                        {left.ms != null
-                          ? `${formatEta(left.ms)} left`
-                          : `${left.pages} pages left`}
+                        {leftToRead(left, !!linked, !!b.locus)}
                       </div>
                     </div>
                   </button>
@@ -349,7 +375,7 @@ export function Device() {
         <div className="toast" onClick={clearReceipt}>
           {lastSync.moved
             ? `${lastSync.title} moved to ${Math.round(lastSync.to * 100)}% in your library`
-            : `${lastSync.title} logged — the app was already further along, so your place kept`}
+            : `${lastSync.title} logged — your place in the app was already up to date`}
         </div>
       )}
 
@@ -366,14 +392,12 @@ export function Device() {
       <FinishSheet
         open={finishing && !!timer && !!timerBook}
         book={timerBook}
-        linkedBook={library.find((b) => b.id === timerBook?.bookId) ?? null}
-        fromPage={timer?.fromPage ?? 0}
+        linkedBook={linkedOf(timerBook)}
+        from={timer?.from}
         ms={elapsedOf(timer)}
-        sessions={timerBook ? byBook[timerBook.id] ?? [] : []}
-        totalWords={library.find((b) => b.id === timerBook?.bookId)?.totalWords}
         onClose={() => setFinishing(false)}
-        onFinish={async (page, note, toLocus) => {
-          await finish(page, note, toLocus);
+        onFinish={async (to, note) => {
+          await finish(to, note);
           setFinishing(false);
         }}
       />
@@ -385,9 +409,8 @@ export function Device() {
             sessions={byBook[detail.id] ?? []}
             libraryPercent={detail.bookId ? progress[detail.bookId]?.percent ?? 0 : null}
             libraryTitle={library.find((b) => b.id === detail.bookId)?.meta.title ?? null}
-            linkedBook={library.find((b) => b.id === detail.bookId) ?? null}
+            linkedBook={linkedOf(detail)}
             coverUrl={detail.bookId ? covers[detail.bookId] : undefined}
-            totalWords={library.find((b) => b.id === detail.bookId)?.totalWords}
             candidates={library.map((b) => ({
               id: b.id,
               label: `${b.meta.title}${b.meta.author ? ` — ${b.meta.author}` : ''}`,
@@ -398,6 +421,7 @@ export function Device() {
               setDetailId(null);
             }}
             onUpdate={(patch) => void updateBook(detail.id, patch)}
+            onScanned={(locus) => void setPosition(detail.id, locus)}
             onLink={(bookId) => void link(detail.id, bookId)}
             onLog={(input) => void logManual({ deviceBookId: detail.id, ...input })}
             onRemoveSession={(id) => void removeSession(id)}
@@ -424,9 +448,6 @@ function AddSheet({
   onAdd: (input: {
     title: string;
     author: string;
-    pages: number;
-    startPage: number;
-    currentPage: number;
     device?: string;
     bookId?: string;
     linkPinned?: boolean;
@@ -437,21 +458,15 @@ function AddSheet({
   const [libraryId, setLibraryId] = useState('');
   const [title, setTitle] = useState('');
   const [author, setAuthor] = useState('');
-  const [pages, setPages] = useState('');
-  const [startPage, setStartPage] = useState('1');
-  const [currentPage, setCurrentPage] = useState('');
   const [device, setDevice] = useState('');
 
   useEffect(() => {
     if (!open) return;
-    setMode('custom');
+    setMode(library.length > 0 ? 'library' : 'custom');
     setLibraryId('');
     setTitle('');
     setAuthor('');
-    setPages('');
-    setStartPage('1');
-    setCurrentPage('');
-  }, [open]);
+  }, [open, library.length]);
 
   // picking a library book fixes the title/author and pins the link;
   // switching back to custom clears both so nothing is linked silently
@@ -464,10 +479,7 @@ function AddSheet({
     }
   };
 
-  const valid =
-    title.trim().length > 1 &&
-    Number(pages) > 1 &&
-    (mode === 'custom' || libraryId !== '');
+  const valid = title.trim().length > 1 && (mode === 'custom' || libraryId !== '');
 
   return (
     <Sheet open={open} onClose={onClose}>
@@ -476,12 +488,19 @@ function AddSheet({
           Track a book
         </h2>
         <p className="muted" style={{ fontSize: 13, marginTop: 8 }}>
-          The page count is what makes syncing possible: it's the scale that
-          turns "I read to page 148" into a percentage this app understands.
+          Nothing about the book's length is needed. Position comes from scanning a
+          line of the page you're on — so what matters is whether the same book is in
+          your library, because that is what a scan is matched against.
         </p>
 
         {library.length > 0 && (
           <div className="segment" style={{ marginTop: 18 }}>
+            <button
+              className={mode === 'library' ? 'on' : ''}
+              onClick={() => setMode('library')}
+            >
+              From your library
+            </button>
             <button
               className={mode === 'custom' ? 'on' : ''}
               onClick={() => {
@@ -491,13 +510,7 @@ function AddSheet({
                 setAuthor('');
               }}
             >
-              Custom
-            </button>
-            <button
-              className={mode === 'library' ? 'on' : ''}
-              onClick={() => setMode('library')}
-            >
-              From your library
+              Not in my library
             </button>
           </div>
         )}
@@ -517,8 +530,8 @@ function AddSheet({
               </select>
             </label>
             <p className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>
-              This links the tracked entry to that book right away, instead of
-              waiting for the title and author to match automatically.
+              Links the two right away instead of waiting for the title and author to
+              match automatically — and makes scanning work from the first session.
             </p>
           </div>
         )}
@@ -538,41 +551,22 @@ function AddSheet({
                 value={author}
                 onChange={(e) => setAuthor(e.currentTarget.value)}
                 placeholder="Ursula K. Le Guin"
-                hint="Matched against your library to link the two automatically."
+                hint="Matched against your library, so importing the EPUB later links the two by itself."
               />
+              <div className="scan-note">
+                Without the book in your library there is nothing to match a scan
+                against, so this entry will track your reading time and leave progress
+                blank. Import the EPUB whenever you like — it links itself and the next
+                scan places you.
+              </div>
             </>
           )}
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: 12 }}>
-            <Field
-              label="Pages on the reader"
-              inputMode="numeric"
-              value={pages}
-              onChange={(e) => setPages(e.currentTarget.value.replace(/\D/g, ''))}
-              placeholder="384"
-            />
-            <Field
-              label="Currently on page"
-              inputMode="numeric"
-              value={currentPage}
-              onChange={(e) => setCurrentPage(e.currentTarget.value.replace(/\D/g, ''))}
-              placeholder="0"
-            />
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: 12 }}>
-            <Field
-              label="Body starts on page"
-              inputMode="numeric"
-              value={startPage}
-              onChange={(e) => setStartPage(e.currentTarget.value.replace(/\D/g, ''))}
-              hint="Front matter skews every percentage. Leave at 1 if unsure."
-            />
-            <Field
-              label="Device"
-              value={device}
-              onChange={(e) => setDevice(e.currentTarget.value)}
-              placeholder="Kobo Libra"
-            />
-          </div>
+          <Field
+            label="Device"
+            value={device}
+            onChange={(e) => setDevice(e.currentTarget.value)}
+            placeholder="Kobo Libra, paperback, …"
+          />
         </div>
 
         <button
@@ -583,9 +577,6 @@ function AddSheet({
             void onAdd({
               title,
               author,
-              pages: Number(pages),
-              startPage: Math.max(1, Number(startPage) || 1),
-              currentPage: Number(currentPage) || 0,
               device: device || undefined,
               ...(mode === 'library' && libraryId
                 ? { bookId: libraryId, linkPinned: true }
@@ -606,10 +597,8 @@ function FinishSheet({
   open,
   book,
   linkedBook,
-  fromPage,
+  from,
   ms,
-  sessions,
-  totalWords,
   onClose,
   onFinish,
 }: {
@@ -617,77 +606,51 @@ function FinishSheet({
   book: DeviceBookRecord | null;
   /** the same book in the library, when there is one and its EPUB is here */
   linkedBook: BookRecord | null;
-  fromPage: number;
+  from?: Locus;
   ms: number;
-  sessions: { ms: number; pages: number; start: number }[];
-  totalWords?: number;
   onClose: () => void;
-  onFinish: (toPage: number, note?: string, toLocus?: Locus) => Promise<void>;
+  onFinish: (to?: Locus, note?: string) => Promise<void>;
 }) {
-  const [toPage, setToPage] = useState('');
   const [note, setNote] = useState('');
-  const [locus, setLocus] = useState<Locus | null>(null);
-  /* Scanning needs the book's own words, so it is offered only when the
-     EPUB is on this device — everywhere else the page number is the only
-     bridge there is, and asking for it plainly beats a shortcut that turns
-     out not to work. Where it is offered, it's the default: a scan reads
-     the exact spot, which is what the page number was always standing in
-     for. `manual` is the fallback, reached either automatically (no scan
-     possible) or by hand ("enter the page instead"). */
-  const [manual, setManual] = useState(false);
+  const [to, setTo] = useState<Locus | null>(null);
+  /* The scan comes first and takes the whole sheet, because it is the only
+     thing here the app cannot work out for itself. Everything after it —
+     the words, the pace, the note — is a summary you confirm. */
+  const [step, setStep] = useState<'scan' | 'confirm'>('scan');
 
-  /* Prefill with what your own pace says you probably reached. It is a
-     guess and is labelled as one, but it is a far better starting point
-     than an empty box, and the number you type over it teaches the next
-     estimate. */
-  const guess = useMemo(() => {
-    if (!book) return null;
-    const rate = pagesPerHour(sessions);
-    if (rate <= 0) return null;
-    return Math.min(book.pages, Math.round(fromPage + (ms / 3_600_000) * rate));
-  }, [book, sessions, fromPage, ms]);
-
-  const canScan = !!book && !!linkedBook && !linkedBook.fileMissing;
+  const canScan = scannable(linkedBook);
 
   useEffect(() => {
-    if (open) {
-      setToPage(guess ? String(guess) : '');
-      setNote('');
-      setLocus(null);
-      setManual(!canScan);
-    }
-  }, [open, guess, canScan]);
+    if (!open) return;
+    setNote('');
+    setTo(null);
+    setStep(canScan ? 'scan' : 'confirm');
+  }, [open, canScan]);
 
   if (!book) return null;
 
-  if (canScan && !manual) {
+  if (step === 'scan' && canScan) {
     return (
       <Sheet open={open} onClose={onClose}>
         <ScanPanel
           open
-          onClose={() => setManual(true)}
-          bookId={linkedBook!.id}
-          spine={linkedBook!.spine}
+          onClose={() => setStep('confirm')}
+          bookId={linkedBook.id}
+          spine={linkedBook.spine}
           title={book.title}
           action="That's where I stopped"
-          cancelLabel="Enter the page number instead"
-          describe={(l) =>
-            `page ${percentToPage(book, l.percent)} · ${Math.round(l.percent * 100)}% through`
-          }
+          cancelLabel="Skip — just save the time"
+          describe={(l) => `${Math.round(l.percent * 100)}% through the book`}
           onLocated={(l) => {
-            setLocus(l);
-            setToPage(String(percentToPage(book, l.percent)));
-            setManual(true);
+            setTo(l);
+            setStep('confirm');
           }}
         />
       </Sheet>
     );
   }
 
-  const to = Number(toPage) || 0;
-  const pages = Math.max(0, to - fromPage);
-  const percent = pageToPercent(book, to);
-  const words = pagesToWords(book, pages, totalWords);
+  const words = wordsBetween(linkedBook?.totalWords ?? 0, from, to ?? undefined);
 
   return (
     <Sheet open={open} onClose={onClose}>
@@ -697,35 +660,24 @@ function FinishSheet({
           {formatDuration(ms, true)} on {book.title}
         </h2>
 
-        <div className="auth-form" style={{ marginTop: 20 }}>
-          <Field
-            label="Stopped on page"
-            inputMode="numeric"
-            autoFocus
-            value={toPage}
-            onChange={(e) => {
-              // typing over a scanned page invalidates the exact position
-              // it came with — the number is no longer standing in for it
-              setLocus(null);
-              setToPage(e.currentTarget.value.replace(/\D/g, ''));
-            }}
-            placeholder={String(fromPage)}
-            hint={
-              locus
-                ? `Matched by scan · ${Math.round(locus.percent * 100)}% through the book`
-                : guess
-                  ? `You'd read to page ${fromPage}. Your recent pace suggests about ${guess}.`
-                  : `You'd read to page ${fromPage} before this session.`
-            }
-          />
+        <div className="scan-note" style={{ marginTop: 14 }}>
+          {to
+            ? from
+              ? `${pct(from)} → ${pct(to)} · ${formatCount(words)} words`
+              : `You're at ${pct(to)}. The first scan places you; from the next one on, this says how far you read.`
+            : canScan
+              ? 'No page scanned, so this session counts its time and leaves your position where it was.'
+              : 'This book is not linked to your library, so there is nothing to scan against — the time still counts everywhere time is counted.'}
+        </div>
 
+        <div className="auth-form" style={{ marginTop: 16 }}>
           {canScan && (
             <button
               className="btn ghost"
               style={{ justifyContent: 'center' }}
-              onClick={() => setManual(false)}
+              onClick={() => setStep('scan')}
             >
-              <IconImage size={15} /> {locus ? 'Scan again' : 'Scan the page instead'}
+              <IconImage size={15} /> {to ? 'Scan again' : 'Scan the page after all'}
             </button>
           )}
 
@@ -737,18 +689,17 @@ function FinishSheet({
           />
         </div>
 
-        {pages > 0 && (
+        {words > 0 && (
           <div className="row" style={{ marginTop: 16 }}>
             <div>
               <div className="label">This session</div>
               <div className="hint">
-                {pages} pages · {formatCount(words)} words ·{' '}
-                {wpm(words, ms) || '—'} wpm
+                {formatCount(words)} words · {wpm(words, ms) || '—'} wpm
               </div>
             </div>
             <div style={{ textAlign: 'right' }}>
               <div className="label">Book</div>
-              <div className="hint">{Math.round(percent * 100)}% read</div>
+              <div className="hint">{pct(to ?? undefined)} read</div>
             </div>
           </div>
         )}
@@ -756,8 +707,7 @@ function FinishSheet({
         <button
           className="auth-submit"
           style={{ marginTop: 18 }}
-          disabled={to < fromPage}
-          onClick={() => void onFinish(to || fromPage, note, locus ?? undefined)}
+          onClick={() => void onFinish(to ?? undefined, note)}
         >
           <IconCheck size={16} /> Save session
         </button>
@@ -775,45 +725,29 @@ function BookDetail({
   libraryTitle,
   linkedBook,
   coverUrl,
-  totalWords,
   candidates,
   timerRunning,
   onStart,
   onUpdate,
+  onScanned,
   onLink,
   onLog,
   onRemoveSession,
   onRemove,
 }: {
   book: DeviceBookRecord;
-  sessions: {
-    id?: number;
-    start: number;
-    ms: number;
-    pages: number;
-    words: number;
-    fromPage: number;
-    toPage: number;
-    note?: string;
-  }[];
+  sessions: DeviceSessionRecord[];
   libraryPercent: number | null;
   libraryTitle: string | null;
   linkedBook: BookRecord | null;
   coverUrl?: string;
-  totalWords?: number;
   candidates: { id: string; label: string }[];
   timerRunning: boolean;
   onStart: () => void;
   onUpdate: (patch: Partial<DeviceBookRecord>) => void;
+  onScanned: (locus: Locus) => void;
   onLink: (bookId: string | null) => void;
-  onLog: (input: {
-    start: number;
-    ms: number;
-    fromPage: number;
-    toPage: number;
-    toLocus?: Locus;
-    note?: string;
-  }) => void;
+  onLog: (input: { start: number; ms: number; from?: Locus; to?: Locus; note?: string }) => void;
   onRemoveSession: (id: number) => void;
   onRemove: () => void;
 }) {
@@ -822,13 +756,11 @@ function BookDetail({
   const [scanning, setScanning] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
 
-  const canScan = !!linkedBook && !linkedBook.fileMissing;
-  const percent = pageToPercent(book, book.currentPage);
+  const canScan = scannable(linkedBook);
+  const percent = book.locus?.percent ?? 0;
   const ms = sessions.reduce((a, s) => a + s.ms, 0);
-  const pages = sessions.reduce((a, s) => a + s.pages, 0);
   const words = sessions.reduce((a, s) => a + s.words, 0);
-  const left = remaining(book, book.currentPage, sessions);
-  const density = wordsPerPage(book, totalWords);
+  const left = remaining(linkedBook?.totalWords, percent, sessions);
 
   /* The panel takes over the whole sheet rather than appearing below the
      statistics: reading a page off a camera wants the screen, and the
@@ -841,13 +773,11 @@ function BookDetail({
         bookId={linkedBook.id}
         spine={linkedBook.spine}
         title={book.title}
-        action="Set as my current page"
+        action="That's where I am"
         cancelLabel="Back"
-        describe={(locus) =>
-          `page ${percentToPage(book, locus.percent)} of ${book.pages} · ${Math.round(locus.percent * 100)}%`
-        }
+        describe={(locus) => `${Math.round(locus.percent * 100)}% through the book`}
         onLocated={(locus) => {
-          onUpdate({ currentPage: percentToPage(book, locus.percent), currentLocus: locus });
+          onScanned(locus);
           setScanning(false);
         }}
       />
@@ -869,11 +799,7 @@ function BookDetail({
             boxShadow: 'var(--shadow-2)',
           }}
         >
-          {linkedBook ? (
-            <BookCover book={linkedBook} url={coverUrl} />
-          ) : (
-            <DeviceCover book={book} />
-          )}
+          {linkedBook ? <BookCover book={linkedBook} url={coverUrl} /> : <DeviceCover book={book} />}
         </div>
         <div style={{ minWidth: 0, flex: 1 }}>
           <h2 className="display" style={{ fontSize: 23 }}>
@@ -887,8 +813,11 @@ function BookDetail({
             <i style={{ width: `${percent * 100}%` }} />
           </div>
           <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-            page {book.currentPage || book.startPage} of {book.pages} ·{' '}
-            {Math.round(percent * 100)}% · about {Math.round(density)} words a page
+            {book.locus
+              ? `${pct(book.locus)} through${book.locusAt ? ` · placed ${relativeDate(book.locusAt)}` : ''}`
+              : canScan
+                ? 'No position yet — scan a page to place it'
+                : 'No position — this book is not in your library'}
           </p>
         </div>
       </div>
@@ -907,7 +836,10 @@ function BookDetail({
             )}
           </span>
         ) : (
-          <span>Not linked to a book in your library — time and pages still count.</span>
+          <span>
+            Not linked to a book in your library — time counts, progress can't be
+            measured. Import the EPUB and it links itself.
+          </span>
         )}
       </div>
 
@@ -916,23 +848,31 @@ function BookDetail({
           <div className="k">Time on this book</div>
           <div className="v num">{formatDuration(ms)}</div>
           <div className="sub">
-            {sessions.length} {sessions.length === 1 ? 'session' : 'sessions'} · {pages}{' '}
-            pages · {formatCount(words)} words
+            {sessions.length} {sessions.length === 1 ? 'session' : 'sessions'} ·{' '}
+            {formatCount(words)} words
           </div>
         </div>
         <div className="card">
           <div className="k">Pace</div>
           <div className="v num">
-            {Math.round(left.pagesPerHour) || '—'}
-            <small>pages/h</small>
+            {wpm(words, ms) || '—'}
+            <small>wpm</small>
           </div>
-          <div className="sub">{wpm(words, ms) || '—'} wpm equivalent</div>
+          <div className="sub">
+            {words > 0 ? 'measured between scans' : 'scan two sessions apart'}
+          </div>
         </div>
         <div className="card">
           <div className="k">Left to read</div>
-          <div className="v num">{left.pages}</div>
+          <div className="v num" style={{ fontSize: 22 }}>
+            {linkedBook ? formatCount(left.words) : '—'}
+          </div>
           <div className="sub">
-            {left.ms != null ? `about ${formatDuration(left.ms, true)}` : 'pages'}
+            {!linkedBook
+              ? 'not in your library'
+              : left.ms != null
+                ? `words · about ${formatDuration(left.ms, true)}`
+                : 'words'}
           </div>
         </div>
         <div className="card">
@@ -1010,12 +950,12 @@ function BookDetail({
                     {new Date(s.start).toLocaleDateString(undefined, {
                       month: 'short',
                       day: 'numeric',
-                    })}{' '}
-                    · p. {s.fromPage}–{s.toPage}
+                    })}
+                    {s.to ? ` · ${s.from ? `${pct(s.from)} → ` : ''}${pct(s.to)}` : ''}
                   </div>
                   <div className="hint">
-                    {formatDuration(s.ms)} · {s.pages} pages ·{' '}
-                    {wpm(s.words, s.ms) || '—'} wpm
+                    {formatDuration(s.ms)}
+                    {s.words > 0 ? ` · ${formatCount(s.words)} words · ${wpm(s.words, s.ms) || '—'} wpm` : ''}
                     {s.note ? ` · ${s.note}` : ''}
                   </div>
                 </div>
@@ -1068,24 +1008,15 @@ function ManualForm({
   book: DeviceBookRecord;
   linkedBook: BookRecord | null;
   onCancel: () => void;
-  onSubmit: (input: {
-    start: number;
-    ms: number;
-    fromPage: number;
-    toPage: number;
-    toLocus?: Locus;
-    note?: string;
-  }) => void;
+  onSubmit: (input: { start: number; ms: number; from?: Locus; to?: Locus; note?: string }) => void;
 }) {
   const [when, setWhen] = useState(dateInput(Date.now() - 3_600_000));
   const [minutes, setMinutes] = useState('30');
-  const [from, setFrom] = useState(String(book.currentPage || book.startPage));
-  const [to, setTo] = useState('');
-  const [locus, setLocus] = useState<Locus | null>(null);
+  const [to, setTo] = useState<Locus | null>(null);
   const [scanning, setScanning] = useState(false);
 
-  const canScan = !!linkedBook && !linkedBook.fileMissing;
-  const valid = Number(minutes) > 0 && Number(to) >= Number(from);
+  const canScan = scannable(linkedBook);
+  const valid = Number(minutes) > 0;
 
   if (scanning && linkedBook) {
     return (
@@ -1097,13 +1028,10 @@ function ManualForm({
           spine={linkedBook.spine}
           title={book.title}
           action="That's where I stopped"
-          cancelLabel="Type the page number instead"
-          describe={(l) =>
-            `page ${percentToPage(book, l.percent)} · ${Math.round(l.percent * 100)}% through`
-          }
+          cancelLabel="Back"
+          describe={(l) => `${Math.round(l.percent * 100)}% through the book`}
           onLocated={(l) => {
-            setLocus(l);
-            setTo(String(percentToPage(book, l.percent)));
+            setTo(l);
             setScanning(false);
           }}
         />
@@ -1129,31 +1057,29 @@ function ManualForm({
             onChange={(e) => setMinutes(e.currentTarget.value.replace(/\D/g, ''))}
           />
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: 12 }}>
-          <Field
-            label="From page"
-            inputMode="numeric"
-            value={from}
-            onChange={(e) => setFrom(e.currentTarget.value.replace(/\D/g, ''))}
-          />
-          <Field
-            label="To page"
-            inputMode="numeric"
-            value={to}
-            onChange={(e) => {
-              setLocus(null);
-              setTo(e.currentTarget.value.replace(/\D/g, ''));
-            }}
-            hint={locus ? `Matched by scan · ${Math.round(locus.percent * 100)}% through` : undefined}
-          />
+
+        {/* The session runs from wherever the book already stood to wherever
+            you say you got to. There is nothing to type: the near end is
+            already known and the far end is a scan or nothing. */}
+        <div className="scan-note">
+          {to
+            ? `${book.locus ? `${pct(book.locus)} → ` : ''}${pct(to)}${
+                linkedBook
+                  ? ` · ${formatCount(wordsBetween(linkedBook.totalWords, book.locus, to))} words`
+                  : ''
+              }`
+            : canScan
+              ? 'Scan where you stopped to count the words too, or save the time on its own.'
+              : 'This book is not in your library, so the session records its time.'}
         </div>
+
         {canScan && (
           <button
             className="btn ghost"
             style={{ justifyContent: 'center' }}
             onClick={() => setScanning(true)}
           >
-            <IconImage size={15} /> {locus ? 'Scan again' : "Don't know the page? Scan it"}
+            <IconImage size={15} /> {to ? 'Scan again' : 'Scan where you stopped'}
           </button>
         )}
       </div>
@@ -1165,13 +1091,12 @@ function ManualForm({
             onSubmit({
               start: new Date(when).getTime(),
               ms: Number(minutes) * 60_000,
-              fromPage: Number(from),
-              toPage: Number(to),
-              toLocus: locus ?? undefined,
+              from: book.locus,
+              to: to ?? undefined,
             })
           }
         >
-          Save
+          <IconCheck size={15} /> Save session
         </button>
         <button className="btn ghost" onClick={onCancel}>
           Cancel
@@ -1194,59 +1119,20 @@ function EditForm({
 }) {
   const [title, setTitle] = useState(book.title);
   const [author, setAuthor] = useState(book.author);
-  const [pages, setPages] = useState(String(book.pages));
-  const [startPage, setStartPage] = useState(String(book.startPage));
-  const [currentPage, setCurrentPage] = useState(String(book.currentPage));
   const [device, setDevice] = useState(book.device ?? '');
-
-  /* The store refuses a combination that cannot exist — a start page past
-     the end, a current page past the end — and quietly clamps it. Seed the
-     boxes from the saved record whenever it changes, so what you are looking
-     at is what the book actually says rather than what you typed at it. */
-  useEffect(() => {
-    setPages(String(book.pages));
-    setStartPage(String(book.startPage));
-    setCurrentPage(String(book.currentPage));
-  }, [book.pages, book.startPage, book.currentPage]);
 
   return (
     <div className="panel" style={{ marginTop: 16 }}>
       <h3>Details</h3>
       <div className="auth-form">
         <Field label="Title" value={title} onChange={(e) => setTitle(e.currentTarget.value)} />
+        <Field label="Author" value={author} onChange={(e) => setAuthor(e.currentTarget.value)} />
         <Field
-          label="Author"
-          value={author}
-          onChange={(e) => setAuthor(e.currentTarget.value)}
+          label="Device"
+          value={device}
+          onChange={(e) => setDevice(e.currentTarget.value)}
+          placeholder="Kobo Libra, paperback, …"
         />
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: 12 }}>
-          <Field
-            label="Total pages"
-            inputMode="numeric"
-            value={pages}
-            onChange={(e) => setPages(e.currentTarget.value.replace(/\D/g, ''))}
-            hint="Correcting this recalculates every past session."
-          />
-          <Field
-            label="Body starts on page"
-            inputMode="numeric"
-            value={startPage}
-            onChange={(e) => setStartPage(e.currentTarget.value.replace(/\D/g, ''))}
-          />
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: 12 }}>
-          <Field
-            label="Currently on page"
-            inputMode="numeric"
-            value={currentPage}
-            onChange={(e) => setCurrentPage(e.currentTarget.value.replace(/\D/g, ''))}
-          />
-          <Field
-            label="Device"
-            value={device}
-            onChange={(e) => setDevice(e.currentTarget.value)}
-          />
-        </div>
 
         <label className="field">
           <span>Linked library book</span>
@@ -1261,6 +1147,18 @@ function EditForm({
               </option>
             ))}
           </select>
+          <em
+            style={{
+              fontStyle: 'normal',
+              fontSize: 11.5,
+              color: 'var(--ink-3)',
+              marginTop: 4,
+              display: 'block',
+            }}
+          >
+            The link is what a scan is matched against — without it this entry can only
+            keep time.
+          </em>
         </label>
       </div>
 
@@ -1271,9 +1169,6 @@ function EditForm({
           onSubmit({
             title: title.trim(),
             author: author.trim(),
-            pages: Math.max(1, Number(pages) || book.pages),
-            startPage: Math.max(1, Number(startPage) || 1),
-            currentPage: Math.max(0, Number(currentPage) || 0),
             device: device.trim() || undefined,
           })
         }

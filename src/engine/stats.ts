@@ -14,8 +14,16 @@ export interface Session {
   end: number;
   /** active reading time, excluding idle gaps */
   ms: number;
+  /** Words. The only unit of reading this app counts.
+
+      There used to be a `pages` here as well, and it meant two different
+      things depending on where the session came from: screenfuls, for
+      reading done in the app, where a page depends on your type size; paper
+      pages, for reading done elsewhere, derived from a page count typed in
+      by hand. Adding the two together produced a number that was not a
+      quantity of anything. Words are exact, come from the EPUB itself, and
+      mean the same on every device — see the header of `engine/device.ts`. */
   words: number;
-  pages: number;
   /** portion of `ms` spent with the pacer running */
   pacedMs: number;
   /** where the reading happened. Absent means in this app, which is what
@@ -33,7 +41,6 @@ export interface DayBucket {
 /** A day with the detail a single-day readout wants. */
 export interface DayTotal extends DayBucket {
   sessions: number;
-  pages: number;
 }
 
 export const dayKey = (t: number | Date): string => {
@@ -121,12 +128,11 @@ export function lastDays(sessions: Session[], days: number): DayBucket[] {
 export function dayTotal(sessions: Session[], when: number | Date = Date.now()): DayTotal {
   const key = dayKey(when);
   const date = when instanceof Date ? new Date(when) : new Date(when);
-  const out: DayTotal = { key, date, ms: 0, words: 0, sessions: 0, pages: 0 };
+  const out: DayTotal = { key, date, ms: 0, words: 0, sessions: 0 };
   for (const s of sessions) {
     if (dayKey(s.start) !== key) continue;
     out.ms += s.ms;
     out.words += s.words;
-    out.pages += s.pages;
     out.sessions++;
   }
   return out;
@@ -143,7 +149,6 @@ export interface Totals {
   sessions: number;
   ms: number;
   words: number;
-  pages: number;
   pacedMs: number;
   avgWpm: number;
   bestWpm: number;
@@ -164,7 +169,6 @@ export function totals(sessions: Session[]): Totals {
     sessions: sessions.length,
     ms,
     words,
-    pages: sum(sessions.map((s) => s.pages)),
     pacedMs: sum(sessions.map((s) => s.pacedMs)),
     avgWpm: wpm(words, ms),
     bestWpm: perSession.length ? Math.max(...perSession) : 0,
@@ -199,7 +203,7 @@ const paceUsable = (s: Session): boolean => s.ms > 60_000 && s.words > 100;
  * average, and a year of slower reading drowns out this month. A projection
  * wants the pace you are on *now*, so each session's weight halves every
  * `halfLifeDays`. Sessions too short to mean anything are dropped rather
- * than allowed to swing it, the same rule `pagesPerHour` uses on the device
+ * than allowed to swing it, the same rule `wordsPerHour` uses on the reader
  * side; the two are the same idea measured in different units.
  */
 export function recentWpm(sessions: Session[], halfLifeDays = 14): number {

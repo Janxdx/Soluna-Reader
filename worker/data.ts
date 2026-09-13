@@ -61,9 +61,9 @@ async function nextSeq(env: Env, userId: string): Promise<number> {
    that knows what it already has. */
 
 export async function pull(env: Env, user: User, cursor: number): Promise<PullResult> {
-  const q = (table: string) =>
+  const q = (table: string, columns = '*') =>
     env.DB.prepare(
-      `select * from ${table} where user_id = ? and row_seq > ? order by row_seq`
+      `select ${columns} from ${table} where user_id = ? and row_seq > ? order by row_seq`
     ).bind(user.id, cursor);
 
   const [books, progress, sessions, bookmarks, deviceBooks, deviceSessions, ratings, settings] =
@@ -72,8 +72,11 @@ export async function pull(env: Env, user: User, cursor: number): Promise<PullRe
       q('progress'),
       q('read_sessions'),
       q('bookmarks'),
-      q('device_books'),
-      q('device_sessions'),
+      q('reader_books'),
+      /* the table names the column for the table it points at; the wire row
+         has been `device_book_id` since before the shelf was renamed, and
+         renaming it there would be a second migration for no gain */
+      q('reader_sessions', '*, reader_book_id as device_book_id'),
       q('ratings'),
       q('settings'),
     ]);
@@ -277,33 +280,36 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
   for (const b of changes.deviceBooks ?? []) {
     stmts.push(
       env.DB.prepare(
-        `insert into device_books (user_id, id, title, author, pages, start_page,
-                                   current_page, book_id, link_pinned, device, added_at,
-                                   finished_at, hue, updated_at, deleted, row_seq)
-         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `insert into reader_books (user_id, id, title, author, book_id, link_pinned,
+                                   device, added_at, finished_at, hue, locus_spine,
+                                   locus_word, locus_percent, locus_at, updated_at,
+                                   deleted, row_seq)
+         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          on conflict(user_id, id) do update set
-           title = excluded.title, author = excluded.author, pages = excluded.pages,
-           start_page = excluded.start_page, current_page = excluded.current_page,
+           title = excluded.title, author = excluded.author,
            book_id = excluded.book_id, link_pinned = excluded.link_pinned,
            device = excluded.device, added_at = excluded.added_at,
            finished_at = excluded.finished_at, hue = excluded.hue,
+           locus_spine = excluded.locus_spine, locus_word = excluded.locus_word,
+           locus_percent = excluded.locus_percent, locus_at = excluded.locus_at,
            updated_at = excluded.updated_at, deleted = excluded.deleted,
            row_seq = excluded.row_seq
-         where excluded.updated_at >= device_books.updated_at`
+         where excluded.updated_at >= reader_books.updated_at`
       ).bind(
         uid,
         str(b.id),
         str(b.title),
         str(b.author),
-        num(b.pages),
-        num(b.start_page),
-        num(b.current_page),
         b.book_id == null ? null : str(b.book_id),
         b.link_pinned ? 1 : 0,
         b.device == null ? null : str(b.device),
         num(b.added_at),
         b.finished_at == null ? null : num(b.finished_at),
         num(b.hue),
+        b.locus_spine == null ? null : num(b.locus_spine),
+        b.locus_word == null ? null : num(b.locus_word),
+        b.locus_percent == null ? null : num(b.locus_percent),
+        b.locus_at == null ? null : num(b.locus_at),
         num(b.updated_at),
         b.deleted ? 1 : 0,
         seq
@@ -314,18 +320,21 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
   for (const s of changes.deviceSessions ?? []) {
     stmts.push(
       env.DB.prepare(
-        `insert into device_sessions (user_id, uid, device_book_id, start_at, end_at, ms,
-                                      from_page, to_page, pages, words, mirror_uid, note,
+        `insert into reader_sessions (user_id, uid, reader_book_id, start_at, end_at, ms,
+                                      from_spine, from_word, from_percent, to_spine,
+                                      to_word, to_percent, words, mirror_uid, note,
                                       updated_at, deleted, row_seq)
-         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          on conflict(user_id, uid) do update set
-           device_book_id = excluded.device_book_id, start_at = excluded.start_at,
-           end_at = excluded.end_at, ms = excluded.ms, from_page = excluded.from_page,
-           to_page = excluded.to_page, pages = excluded.pages, words = excluded.words,
-           mirror_uid = excluded.mirror_uid, note = excluded.note,
-           updated_at = excluded.updated_at, deleted = excluded.deleted,
-           row_seq = excluded.row_seq
-         where excluded.updated_at >= device_sessions.updated_at`
+           reader_book_id = excluded.reader_book_id, start_at = excluded.start_at,
+           end_at = excluded.end_at, ms = excluded.ms,
+           from_spine = excluded.from_spine, from_word = excluded.from_word,
+           from_percent = excluded.from_percent, to_spine = excluded.to_spine,
+           to_word = excluded.to_word, to_percent = excluded.to_percent,
+           words = excluded.words, mirror_uid = excluded.mirror_uid,
+           note = excluded.note, updated_at = excluded.updated_at,
+           deleted = excluded.deleted, row_seq = excluded.row_seq
+         where excluded.updated_at >= reader_sessions.updated_at`
       ).bind(
         uid,
         str(s.uid),
@@ -333,9 +342,12 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
         num(s.start_at),
         num(s.end_at),
         num(s.ms),
-        num(s.from_page),
-        num(s.to_page),
-        num(s.pages),
+        s.from_spine == null ? null : num(s.from_spine),
+        s.from_word == null ? null : num(s.from_word),
+        s.from_percent == null ? null : num(s.from_percent),
+        s.to_spine == null ? null : num(s.to_spine),
+        s.to_word == null ? null : num(s.to_word),
+        s.to_percent == null ? null : num(s.to_percent),
         num(s.words),
         s.mirror_uid == null ? null : str(s.mirror_uid),
         s.note == null ? null : str(s.note),

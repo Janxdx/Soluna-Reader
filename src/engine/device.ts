@@ -1,30 +1,36 @@
-/* Translating between a physical reader and this app.
+/* Translating between a book read somewhere else and this app.
 
-   An e-ink reader counts pages; this app counts words. The only bridge
-   between them is that both are linear traversals of the same text, so a
-   page number can be expressed as a fraction of the book and that fraction
-   read back as a word position. Everything here is that one idea, applied
-   carefully:
+   This module used to be about page numbers. An e-ink reader counts pages,
+   the app counts words, and the bridge was a proportion: page 200 of 300 is
+   two thirds, two thirds of the words is where you are. It was arithmetic on
+   three numbers typed in by hand — the length of the book, the page the body
+   starts on, the page you are on — and every one of them was a guess that
+   had to be right for the answer to be worth anything.
 
-     page  →  fraction  →  word index  →  spine index + word in chapter
+   They were not right. A reader counts pages by screenful, so the number on
+   a Kobo has nothing to do with the number printed in a paperback; a page
+   count includes acknowledgements and an index that are not the book; front
+   matter had to be measured before the first sum could be done. Correcting
+   any of them changed what every past session had meant. What came out the
+   far end was a position that was roughly right on a good day and confidently
+   wrong on a bad one.
 
-   The care is in the edges. Page 1 is *not* 0% and the last page is not
-   more than 100%; front matter (title, copyright, contents) occupies real
-   pages on the reader but no words here, so the body is what gets mapped;
-   and a chapter's word count is what we have, not its rendered span count,
-   so the last step is proportional rather than exact.
+   So it is gone, and what replaces it is the thing the app can actually be
+   certain about: **the words on the page in front of you**. Scan a line,
+   `engine/passage.ts` finds it in the book, and the result is not a
+   proportion but a place — this word, in this chapter. No length to type in,
+   no front matter to discount, nothing to correct later, and the same answer
+   whichever edition, device or type size you happen to be holding.
+
+   What is left here is the small amount of translation that still has to
+   happen: between a position and a fraction of the book, and between a pile
+   of past sessions and a guess at when you will finish.
 
    No React, no browser APIs — this is engine code. */
 
 import type { SpineEntry } from './types';
 
-export interface PagedBook {
-  /** last page of the book as the reader numbers them */
-  pages: number;
-  /** first page of the body text; 1 when there is no front matter */
-  startPage: number;
-}
-
+/** Where you are, in a form that survives a change of edition or type size. */
 export interface Locus {
   spineIndex: number;
   wordIndex: number;
@@ -34,81 +40,19 @@ export interface Locus {
 
 const clamp01 = (n: number): number => (n < 0 ? 0 : n > 1 ? 1 : n);
 
-/* ── the three numbers, kept consistent ───────────────────────────── */
-
-export interface Geometry {
-  pages: number;
-  startPage: number;
-  currentPage: number;
-}
-
-/**
- * The only combinations of the three page numbers that mean anything.
- *
- * Every derivation in this file divides by `bodyPages` or measures against
- * `pages`, and each one is individually defensible about its own input while
- * assuming the other two agree with it. They do not have to: the numbers are
- * typed in by hand, into three separate boxes, about a book the app has
- * never seen. A start page past the end collapses `bodyPages` to 1, which
- * makes one reader page worth the entire novel and every session's word
- * count absurd; a current page past the end pins the book at 100%, and
- * because the library position only ever moves forward, that is permanent.
- *
- * Neither of those is a sum that went wrong — both are perfectly good
- * arithmetic on a combination that cannot exist. So the combination is
- * refused here, once, at the only door the three numbers come through,
- * rather than defended against in each of the dozen places downstream.
- *
- * Clamping rather than rejecting: the reader is mid-correction, half-way
- * through fixing a page count they know is wrong, and an error message that
- * blocks the save would trap them in the bad state they are trying to leave.
- */
-export function clampGeometry(g: Geometry): Geometry {
-  const pages = Math.max(1, Math.round(g.pages) || 1);
-  return {
-    pages,
-    startPage: Math.min(pages, Math.max(1, Math.round(g.startPage) || 1)),
-    /* 0 is "not started", and stays distinct from `startPage - 1`: the card
-       shows the start page until the first session, and a book whose body
-       begins on page 17 should not claim you have read 16 pages of it. */
-    currentPage: Math.min(pages, Math.max(0, Math.round(g.currentPage) || 0)),
-  };
-}
-
-/** Pages that actually hold body text. Always at least 1. */
-export const bodyPages = (b: PagedBook): number =>
-  Math.max(1, b.pages - Math.max(1, b.startPage) + 1);
-
-/**
- * Fraction of the book finished once page `page` has been *read to the end*.
- *
- * Finishing the first body page of a 300-page book is 1/300, not 0 — you did
- * read it — and finishing the last page is exactly 1. Pages before the body
- * (front matter) count as nothing, which is why they are configurable: get
- * `startPage` right once and every later number follows from it.
- */
-export function pageToPercent(b: PagedBook, page: number): number {
-  const start = Math.max(1, b.startPage);
-  return clamp01((page - start + 1) / bodyPages(b));
-}
-
-/** The inverse: the page you are on at a given fraction of the book. */
-export function percentToPage(b: PagedBook, percent: number): number {
-  const start = Math.max(1, b.startPage);
-  const page = start + clamp01(percent) * bodyPages(b) - 1;
-  return Math.min(b.pages, Math.max(start, Math.round(page)));
-}
+/* ── positions ────────────────────────────────────────────────────── */
 
 /**
  * Turn a fraction of a book into a position the reader can open at.
  *
+ * Used in one direction only now — carrying a position the *app* holds over
+ * to a card — because a scan arrives as a locus already and never needs to
+ * be reconstructed from a percentage.
+ *
  * `spine[i].words` was counted at import, so walking the spine gives an
  * exact chapter. Within the chapter the position is proportional: we know
  * how many words it holds but not where they land on screen, and screen
- * layout depends on font size and device anyway. The error is bounded by
- * one chapter's worth of proportional drift, which for a normal chapter is
- * a handful of paragraphs — close enough to recognise where you were, which
- * is the honest limit of syncing on page counts alone.
+ * layout depends on font size and device anyway.
  */
 export function percentToLocus(spine: SpineEntry[], percent: number): Locus {
   const p = clamp01(percent);
@@ -146,85 +90,84 @@ export function locusToPercent(
   return clamp01((before + wordIndex) / total);
 }
 
-/* ── density ──────────────────────────────────────────────────────── */
-
-/** Fallback when a reader book has no linked EPUB to measure against.
-    A mass-market paperback page runs 250–300 words; this is deliberately
-    mid-range and only ever used for estimates that are labelled as such. */
-export const ASSUMED_WORDS_PER_PAGE = 270;
-
-/** Words on one reader page, measured from the linked book when possible. */
-export function wordsPerPage(b: PagedBook, totalWords?: number): number {
-  if (!totalWords) return ASSUMED_WORDS_PER_PAGE;
-  return totalWords / bodyPages(b);
-}
-
-/** What a stretch of reader pages is worth in words. */
-export function pagesToWords(
-  b: PagedBook,
-  pages: number,
-  totalWords?: number
+/**
+ * How much of a book lies between two positions, in words.
+ *
+ * Both ends come from scans, so this is a measurement rather than an
+ * estimate — the only one of its kind in the app. A session that ends
+ * before it began (you turned back, or the earlier scan was the wrong one)
+ * is worth nothing rather than a negative amount: time still counts, words
+ * do not go into the red.
+ */
+export function wordsBetween(
+  totalWords: number,
+  from: Locus | undefined,
+  to: Locus | undefined
 ): number {
-  return Math.max(0, Math.round(pages * wordsPerPage(b, totalWords)));
+  if (!from || !to || !totalWords) return 0;
+  return Math.max(0, Math.round((to.percent - from.percent) * totalWords));
 }
 
 /* ── pace and projections ─────────────────────────────────────────── */
 
-export interface PageSession {
+export interface PacedSession {
   ms: number;
-  pages: number;
+  words: number;
   start: number;
 }
 
 /**
- * Pages per hour, weighted towards recent sessions.
+ * Words per hour, weighted towards recent sessions.
  *
  * A book you started slowly and are now racing through should project from
  * the racing, so each session's weight halves every `halfLifeDays`. Sessions
  * too short to mean anything are dropped rather than allowed to swing it.
  */
-export function pagesPerHour(sessions: PageSession[], halfLifeDays = 14): number {
-  const usable = sessions.filter((s) => s.ms > 60_000 && s.pages > 0);
+export function wordsPerHour(sessions: PacedSession[], halfLifeDays = 14): number {
+  const usable = sessions.filter((s) => s.ms > 60_000 && s.words > 0);
   if (!usable.length) return 0;
 
   const now = Date.now();
-  let pages = 0;
+  let words = 0;
   let hours = 0;
   for (const s of usable) {
     const age = (now - s.start) / 86_400_000;
     const weight = Math.pow(0.5, age / halfLifeDays);
-    pages += s.pages * weight;
+    words += s.words * weight;
     hours += (s.ms / 3_600_000) * weight;
   }
-  return hours > 0 ? pages / hours : 0;
+  return hours > 0 ? words / hours : 0;
 }
 
 export interface Remaining {
-  pages: number;
+  words: number;
   /** null when there isn't enough history to say anything honest */
   ms: number | null;
   /** epoch ms of the projected finish, at your recent daily rate */
   finishAt: number | null;
-  pagesPerHour: number;
+  wordsPerHour: number;
 }
 
 /**
- * Time left in a book, and the date you'd finish at your current habits.
+ * How much of a book is left, and the date you'd finish at your habits.
  *
  * Two different rates are involved and conflating them is the usual mistake:
- * *pages per hour* says how long the remaining pages take to read, while
- * *minutes per day* says how long it takes you to get around to reading them.
- * The finish date needs both.
+ * *words per hour* says how long the rest takes to read, while *minutes per
+ * day* says how long it takes you to get around to reading them. The finish
+ * date needs both.
+ *
+ * `null` for an unlinked book rather than a number from a guessed length:
+ * refusing to answer is the whole point of this rewrite.
  */
 export function remaining(
-  b: PagedBook,
-  currentPage: number,
-  sessions: PageSession[]
+  totalWords: number | undefined,
+  percent: number,
+  sessions: PacedSession[]
 ): Remaining {
-  const left = Math.max(0, b.pages - Math.max(currentPage, b.startPage - 1));
-  const rate = pagesPerHour(sessions);
-  if (rate <= 0) {
-    return { pages: left, ms: null, finishAt: null, pagesPerHour: 0 };
+  const left = totalWords ? Math.max(0, Math.round(totalWords * (1 - clamp01(percent)))) : 0;
+  const rate = wordsPerHour(sessions);
+  if (!totalWords || rate <= 0) {
+    return { words: left, ms: null, finishAt: null, wordsPerHour: rate };
   }
 
   const ms = Math.round((left / rate) * 3_600_000);
@@ -237,10 +180,10 @@ export function remaining(
   const msPerDay = recent.reduce((a, s) => a + s.ms, 0) / 28;
 
   return {
-    pages: left,
+    words: left,
     ms,
     finishAt: msPerDay > 60_000 ? Date.now() + (ms / msPerDay) * 86_400_000 : null,
-    pagesPerHour: rate,
+    wordsPerHour: rate,
   };
 }
 
@@ -252,7 +195,7 @@ export function remaining(
 export function normalizeTitle(s: string): string {
   return (s ?? '')
     .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[̀-ͯ]/g, '')
     .toLowerCase()
     .split(/[:–—]/)[0] // drop the subtitle
     .replace(/\b(a|an|the|der|die|das|ein|eine|le|la|les|el|il)\b/g, ' ')
@@ -263,7 +206,7 @@ export function normalizeTitle(s: string): string {
 export function normalizeAuthor(s: string): string {
   const plain = (s ?? '')
     .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[̀-ͯ]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9,\s]+/g, ' ');
   // "Le Guin, Ursula K." → surname only, which is the part that agrees
@@ -298,11 +241,13 @@ export interface Candidate {
 /**
  * Find the library book a reader book is the same book as.
  *
- * Only exact matches on the normalised title count, because this links
- * silently: a wrong link quietly rewrites your reading position, so the
- * bar to make one has to be higher than "looks similar". A matching
- * surname is required when both sides name an author, and a title that
- * matches two different books is treated as no match at all.
+ * This matters more than it did. A link used to be a convenience — it
+ * improved the word counts a card reported. Now it is the whole mechanism:
+ * an unlinked card has no text to match a scan against, so it can measure
+ * time and nothing else. Which is why the bar to make one is still high —
+ * exact normalised title, agreeing surname, and a title matching two books
+ * counts as matching none — and why the app says plainly when there is no
+ * link rather than quietly carrying on.
  */
 export function findMatch(
   probe: { title: string; author: string },

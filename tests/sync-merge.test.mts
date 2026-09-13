@@ -172,7 +172,6 @@ await db.sessions.add({
   end: 2,
   ms: 1,
   words: 1,
-  pages: 1,
   pacedMs: 0,
   source: 'app',
 } as any);
@@ -271,58 +270,84 @@ check('a server deletion removes the rating', !(await db.ratings.get('rt1')));
 
 /* ── 4 ─ the sync store starts clean ─────────────────────────────── */
 
-/* ── the exact position a card carries, which has no column on the wire ──
+/* ── the position a card carries ──────────────────────────────────────
 
-   `currentLocus` is stamped by a scan or by a library pull and is more
-   precise than the page number. The merge writes device books with `put`,
-   which replaces the record, so an incoming row used to wipe it on every
-   sync — silently demoting an exact position to an estimate. It is kept when
-   it still describes the page the row carries, and dropped when it does not,
-   which is the same trust rule `recomputeBook` applies. */
+   It used to have no column on the wire at all: the merge wrote device books
+   with `put`, so every sync quietly wiped the exact spot a scan had stamped
+   and dropped the card back to estimating from a page number. There is no
+   page number to fall back to now, so the position travels — four nullable
+   columns, null together, because a card that has never been scanned has no
+   position and that is a real state rather than zero. */
 
 const cardRow = {
   user_id: 'u1',
-  id: 'dev-locus',
+  id: 'card-1',
   title: 'Solaris',
   author: 'Lem',
-  pages: 300,
-  start_page: 1,
-  current_page: 150,
   book_id: null,
   link_pinned: false,
   device: null,
   added_at: 1,
   finished_at: null,
   hue: 3,
+  locus_spine: 1,
+  locus_word: 4242,
+  locus_percent: 0.5,
+  locus_at: 100,
   updated_at: 100,
   deleted: false,
 };
 
-await db.deviceBooks.put({
-  id: 'dev-locus',
-  title: 'Solaris',
-  author: 'Lem',
-  pages: 300,
-  startPage: 1,
-  currentPage: 150,
-  currentLocus: { spineIndex: 1, wordIndex: 4242, percent: 0.5 },
-  addedAt: 1,
-  hue: 3,
-  updatedAt: 50,
-});
-
 await merge({ ...emptyChanges(), deviceBooks: [cardRow] });
-check('an exact position survives a sync that agrees with it',
-  (await db.deviceBooks.get('dev-locus'))!.currentLocus?.wordIndex === 4242,
-  JSON.stringify((await db.deviceBooks.get('dev-locus'))!.currentLocus));
+{
+  const got = await db.deviceBooks.get('card-1');
+  check('a scanned position crosses the wire intact',
+    got?.locus?.wordIndex === 4242 && got?.locus?.percent === 0.5 && got?.locusAt === 100,
+    JSON.stringify(got?.locus));
+}
 
 await merge({
   ...emptyChanges(),
-  deviceBooks: [{ ...cardRow, current_page: 30, updated_at: 200 }],
+  deviceBooks: [{ ...cardRow, locus_spine: 2, locus_word: 10, locus_percent: 0.8, locus_at: 200, updated_at: 200 }],
 });
-check('but is dropped when the row moved the page somewhere else',
-  (await db.deviceBooks.get('dev-locus'))!.currentLocus === undefined,
-  JSON.stringify((await db.deviceBooks.get('dev-locus'))!.currentLocus));
+check('and a later one replaces it',
+  (await db.deviceBooks.get('card-1'))?.locus?.percent === 0.8);
+
+await merge({
+  ...emptyChanges(),
+  deviceBooks: [{ ...cardRow, id: 'card-2', locus_spine: null, locus_word: null, locus_percent: null, locus_at: null }],
+});
+{
+  const got = await db.deviceBooks.get('card-2');
+  check('a card that has never been scanned arrives without a position',
+    got != null && got.locus === undefined && got.locusAt === undefined,
+    JSON.stringify(got));
+}
+
+await merge({
+  ...emptyChanges(),
+  deviceSessions: [{
+    user_id: 'u1',
+    uid: 'sess-1',
+    device_book_id: 'card-1',
+    start_at: 10,
+    end_at: 20,
+    ms: 10,
+    from_spine: 0, from_word: 5, from_percent: 0.1,
+    to_spine: 1, to_word: 7, to_percent: 0.3,
+    words: 20_000,
+    mirror_uid: null,
+    note: null,
+    updated_at: 10,
+    deleted: false,
+  }],
+});
+{
+  const got = await db.deviceSessions.where('uid').equals('sess-1').first();
+  check('a session carries both ends of the stretch it covered',
+    got?.from?.percent === 0.1 && got?.to?.percent === 0.3 && got?.words === 20_000,
+    JSON.stringify(got));
+}
 
 check('sync starts idle', useSync.getState().status === 'idle');
 

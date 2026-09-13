@@ -86,7 +86,6 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
   const sessionRef = useRef({
     start: Date.now(),
     activeMs: 0,
-    pages: 0,
     startWords: 0,
     pacedMs: 0,
   });
@@ -139,7 +138,6 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
       sessionRef.current = {
         start: Date.now(),
         activeMs: 0,
-        pages: 0,
         startWords: 0,
         pacedMs: 0,
       };
@@ -157,7 +155,6 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
     if (!geo || !el) return;
     const p = Math.min(Math.max(0, target), geo.pages - 1);
     scrollToPage(el, p, geo);
-    if (p !== pageRef.current) sessionRef.current.pages++;
     pageRef.current = p;
     setPage(p);
   }, []);
@@ -273,7 +270,6 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
     if (jumpRef.current) {
       // land from a jump: count from here, not from where we jumped off
       sessionRef.current.startWords = globalWords(spineRef.current, wordRef.current);
-      sessionRef.current.pages = 0;
       jumpRef.current = false;
     }
     pacer.load(
@@ -376,7 +372,6 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
       flushSessionRef.current();
       relayout(at);
       sessionRef.current.startWords = globalWords(spineRef.current, wordRef.current);
-      sessionRef.current.pages = 0;
     },
     [goChapter, relayout, globalWords]
   );
@@ -526,12 +521,10 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
       end: Date.now(),
       ms: s.activeMs,
       words,
-      pages: s.pages,
       pacedMs: Math.round(pacer.pacedMs),
     });
     s.start = Date.now();
     s.activeMs = 0;
-    s.pages = 0;
     s.startWords = globalWords(spineRef.current, wordRef.current);
     pacer.pacedMs = 0;
   }, [bookId, globalWords, pacer, recordSession]);

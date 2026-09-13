@@ -4,6 +4,7 @@ import type { Session } from '../engine/stats';
 import type { RatingRecord } from '../engine/rating';
 import type { PackedPassageIndex } from '../engine/passageStore';
 import type { EditionData } from '../engine/edition';
+import type { Locus } from '../engine/device';
 
 export interface BookRecord {
   id: string;
@@ -91,13 +92,8 @@ export interface DeviceBookRecord {
   id: string;
   title: string;
   author: string;
-  /** number of the last page of the book as the reader counts them */
-  pages: number;
-  /** first page of the body text — front matter would otherwise skew every % */
-  startPage: number;
-  /** page the reader is on now (last page read) */
-  currentPage: number;
-  /** linked book in the library, when one matches */
+  /** linked book in the library. Without one there is no text for a scan to
+      match against, so an unlinked card measures time and nothing else. */
   bookId?: string;
   /** true once a link has been confirmed or deliberately broken by hand,
       so auto-matching never overrules a decision you already made */
@@ -109,13 +105,18 @@ export interface DeviceBookRecord {
   finishedAt?: number;
   /** stable gradient seed, same idea as BookRecord.hue */
   hue: number;
-  /** exact position `currentPage` was set from — a scan match or a library
-      read — kept alongside the page number rather than instead of it, since
-      pace math and the shelf card still want a plain integer. Only trusted
-      by `recomputeBook` while it agrees with `currentPage` within about a
-      page; a page typed by hand afterwards silently outruns it and it goes
-      back to being unused rather than wrong. See `store/device.ts`. */
-  currentLocus?: { spineIndex: number; wordIndex: number; percent: number };
+
+  /** Where you are — the only statement of position this shelf holds, and it
+      comes from a scan. There is no page count, no start page and no current
+      page any more: see the header of `engine/device.ts` for why proportions
+      derived from hand-typed page numbers were abandoned. Absent until the
+      first scan, which is an honest state and is shown as one. */
+  locus?: Locus;
+  /** when `locus` was last stated, epoch ms. Its own stamp rather than
+      `updatedAt`, because renaming a card must not make its position look
+      newer than a chapter you read in the app since. This is the whole of
+      the merge rule between the two shelves: the later statement wins. */
+  locusAt?: number;
 }
 
 export interface DeviceSessionRecord {
@@ -127,22 +128,18 @@ export interface DeviceSessionRecord {
   end: number;
   /** active time, pauses excluded */
   ms: number;
-  fromPage: number;
-  toPage: number;
-  /** toPage − fromPage, stored so an edited page count can't rewrite history */
-  pages: number;
-  /** words this is worth, from the linked book's density (0 when unknown) */
+  /** Where the session began and ended. Both are scan matches (or, for the
+      opening one, wherever the card already stood), and the distance between
+      them is the only exact measurement of reading this app has ever had.
+      Either may be absent: time on an unlinked book still counts. */
+  from?: Locus;
+  to?: Locus;
+  /** words between the two, 0 when there is no book to measure against */
   words: number;
   /** uid of the mirrored library session, so an edit updates rather than duplicates */
   mirrorUid?: string;
   note?: string;
   updatedAt: number;
-  /** where a scan matched the stopping point, when this session was logged
-      that way — the exact position, kept separately from the derived
-      `toPage` so later reconciliation doesn't have to re-approximate it */
-  toSpineIndex?: number;
-  toWordIndex?: number;
-  toPercent?: number;
 }
 
 /* ── the passage index ─────────────────────────────────────────────
@@ -354,7 +351,100 @@ class SolunaDB extends Dexie {
       passages: 'bookId, usedAt',
       editions: 'key, usedAt, fetchedAt',
     });
+
+    /* v7 takes the page numbers out of the reader shelf.
+
+       Position used to be `currentPage` out of `pages`, with `startPage` to
+       discount the front matter, and everything downstream was a proportion
+       of three numbers typed in by hand. It is a scan match now — see the
+       header of `engine/device.ts` for why — so a card holds a `locus` and
+       the stamp it was taken at, and a session holds the two loci it ran
+       between plus the words that lie between them.
+
+       The old numbers are converted once rather than discarded. A page
+       count you entered was your best guess at the shape of the book, and
+       the proportion it implies is a fair place to stand until the next
+       scan replaces it with a real one: `locusAt` is backdated to the row's
+       own `updatedAt`, so anything the app has done since correctly counts
+       as the later statement. Sessions keep their time and their word
+       count, which were already the two things worth keeping; their page
+       span is dropped, because a span of pages whose length nobody trusts
+       is exactly what this is a migration away from. */
+    this.version(7)
+      .stores({
+        books: 'id, addedAt, finishedAt, updatedAt',
+        files: 'bookId',
+        covers: 'bookId',
+        progress: 'bookId, updatedAt',
+        sessions: '++id, bookId, start, &uid',
+        bookmarks: '++id, bookId, createdAt, &uid, updatedAt',
+        settings: 'key',
+        tombstones: 'key, at',
+        deviceBooks: 'id, addedAt, updatedAt, bookId',
+        deviceSessions: '++id, deviceBookId, start, &uid, updatedAt',
+        ratings: 'id, bookId, deviceBookId, ratedAt, overall, updatedAt',
+        passages: 'bookId, usedAt',
+        editions: 'key, usedAt, fetchedAt',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('deviceBooks')
+          .toCollection()
+          .modify((b: Record<string, unknown>) => {
+            const exact = b.currentLocus as Locus | undefined;
+            const percent = exact?.percent ?? pageFraction(b);
+
+            if (percent != null) {
+              b.locus = exact ?? { spineIndex: 0, wordIndex: 0, percent };
+              b.locusAt = (b.updatedAt as number) ?? (b.addedAt as number) ?? 0;
+            }
+            delete b.pages;
+            delete b.startPage;
+            delete b.currentPage;
+            delete b.currentLocus;
+          });
+
+        await tx
+          .table('deviceSessions')
+          .toCollection()
+          .modify((s: Record<string, unknown>) => {
+            const spineIndex = s.toSpineIndex as number | undefined;
+            const wordIndex = s.toWordIndex as number | undefined;
+            const percent = s.toPercent as number | undefined;
+            if (percent != null) {
+              s.to = { spineIndex: spineIndex ?? 0, wordIndex: wordIndex ?? 0, percent };
+            }
+            delete s.fromPage;
+            delete s.toPage;
+            delete s.pages;
+            delete s.toSpineIndex;
+            delete s.toWordIndex;
+            delete s.toPercent;
+          });
+      });
   }
+}
+
+/**
+ * The fraction of a book an old page-based card had reached, or null when
+ * its numbers never said anything — a card added and never read from.
+ *
+ * A local copy of arithmetic that no longer exists anywhere else, which is
+ * as it should be: a migration is the one place the old shape is still real,
+ * and importing it from `engine/device.ts` would mean keeping it alive there
+ * for the sake of code that runs once per device, for ever.
+ */
+function pageFraction(b: Record<string, unknown>): number | null {
+  const pages = Number(b.pages);
+  const startPage = Number(b.startPage);
+  const currentPage = Number(b.currentPage);
+  if (!Number.isFinite(pages) || pages < 1) return null;
+  if (!Number.isFinite(currentPage) || currentPage <= 0) return null;
+
+  const start = Number.isFinite(startPage) ? Math.max(1, startPage) : 1;
+  const body = Math.max(1, pages - start + 1);
+  const p = (currentPage - start + 1) / body;
+  return p <= 0 ? null : p > 1 ? 1 : p;
 }
 
 export const db = new SolunaDB();
