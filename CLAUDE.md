@@ -437,6 +437,268 @@ Known rough edge: the first scan of a long novel blocks the main thread for
 about a second while the index builds. Moving `buildPassageIndex` into a Web
 Worker is the obvious follow-up.
 
+### Why the photo path was reading garbage (2026-09-13)
+
+Jan asked whether we could swap Tesseract for `baidu/Unlimited-OCR`, the
+document-parsing VLM, "because it keeps the structure of the page". Two
+answers, and the second is the one that mattered.
+
+Structure is not what this feature needs. The recognised text goes to
+`locatePassage` and nowhere else; it is folded, shingled and aligned as a
+*sequence of words*, and headings, columns and reading-order markup are
+thrown away in the first line. Nor could the model run here: it is PyTorch +
+CUDA in bfloat16, so "use it" means a GPU endpoint, a Worker proxy, per-scan
+cost, and retracting the promise in `ocr/recognize.ts`'s header that the page
+never leaves the device. Worth doing only if the local path is actually out
+of room, and it was not — it had three bugs.
+
+- **The language was hardcoded `eng`.** Tesseract's LSTM is trained per
+  language and decodes against that language's characters and word shapes;
+  asked to read German it cannot emit ä, ö, ü or ß *at all* and bends every
+  compound towards something English-shaped. Not "a bit worse" — the wrong
+  model. The book has known the answer all along in `meta.language`
+  (`dc:language`, parsed at import), so `ocr/language.ts` maps it to a
+  traineddata name and `scanLanguage()` in `scan/session.ts` fetches it. The
+  worker is now keyed by language and torn down when it changes: a Tesseract
+  worker cannot be re-initialised with different data, and holding two WASM
+  heaps to make the rare case fast would cost the common case its tab.
+- **`PSM.SINGLE_BLOCK` shredded every photograph of a spread.** Told there is
+  one block, Tesseract reads *across the gutter* — left line 1, right line 1,
+  left line 2. Every word correct, the sequence destroyed, which is the one
+  failure the matcher cannot absorb, because alignment is all it does. A
+  perfect scan of a spread scored like noise. Now `PSM.AUTO` when the frame
+  is landscape (a single page is portrait in every trade format), and no
+  paper photographed straight-on is wider than tall.
+- **The contrast stretch was a global threshold in disguise.**
+  `(v - 128) * 1.35 + 128` assumes even lighting. Under a lamp, paper in the
+  bright half is brighter than *ink* in the shadow, so no single number
+  separates them and the stretch made it worse. `ocr/field.ts` divides the
+  lighting out instead: a 90th-percentile background per 64px tile ("what is
+  the paper doing here"), a 3×3 blur so a tile that fell inside a heading
+  does not punch a hole, bilinear sampling so no tile seam becomes an edge
+  for the layout analyser, then divide. Deliberately not binarised —
+  Tesseract places character edges using the anti-aliasing. The guard against
+  a paperless region (a plate, a woodcut) is a cap on *gain*, not a floor on
+  the background: a floor can't tell real paper in deep shadow from ink, and
+  clamping it was exactly what re-broke the shadowed half in testing.
+
+Also `dehyphenate` in `engine/passage.ts` was `[A-Za-z]`-only, so German
+words broken after ö or ß — "schlie-ßen" — stayed split into two tokens on
+the OCR side and whole on the book's, misaligning everything downstream.
+Unicode classes now; the continuation must still be lowercase, so a real
+compound across a break is left as the author set it.
+
+Untested against a real photograph — `tests/ocr-field.test.mts` proves the
+arithmetic on a synthetic page lit 4:1 across the frame, which is the case
+that used to be unsolvable, but nobody has yet pointed a camera at a German
+paperback and watched the score.
+
+## The reader card and the library book (2026-09-13)
+
+Four bugs, one shape: the device shelf and the library are two halves of one
+habit, and the rules that keep them in step were written for *reading* and
+then applied to *corrections* as well.
+
+**Forward-only is right for a session and wrong for a correction.**
+`recomputeBook` moves the library position forward only, which is what stops
+thirty pages on the Kindle rewinding where the app thinks you are. But the
+page counts those pages are measured against are typed in by hand and get
+fixed later, and under a forward-only rule a fix could only ever be applied
+when it happened to make the number bigger. Tell the app a 300-page paperback
+is really 400 and page 200 stops being two thirds and becomes a half — and the
+library kept two thirds, permanently, because two thirds is further. Then
+`pullFromLibrary` pushed *back* and dragged the card itself from page 200 to
+267, to match a figure derived from the count you had just disowned. That is
+the "komische Zustände" Jan reported.
+
+`updateBook` now carries what the position looked like under the geometry it
+is replacing (`Rebase` = the old percent, plus one old page of tolerance).
+`recomputeBook` may write downward **only** when the library is still sitting
+on that figure — proof the card's own arithmetic put it there. If the app has
+read past it since, forward-only still holds. `tests/device-store.test.mts`
+§6b/6c pins both directions.
+
+**Impossible triples were accepted and wrecked everything downstream.** Three
+separate boxes, no cross-checking: a start page past the end collapsed
+`bodyPages` to 1, which makes one reader page worth the entire novel and every
+session's word count absurd; a current page past the end pinned the book at
+100%, and forward-only made that permanent. `clampGeometry` in
+`engine/device.ts` is now the single door all three come through — clamping,
+not rejecting, because the reader is mid-correction and an error that blocks
+the save traps them in the state they are trying to leave. The edit sheet
+re-seeds its boxes from the saved record so the clamp is visible.
+
+**A new card started at page zero.** You do not add a reader card for a book
+you have never opened — the usual reason is that you have been reading it in
+the app and are carrying on with it on paper. `addBook`/`link`/`autoLink` now
+`adoptPosition` first (forward-only, so a page typed on the way still wins),
+then push back.
+
+**`addBook` and `updateBook` never reloaded the library store**, unlike
+`link`, `logManual` and `removeSession`. `recomputeBook` wrote `db.progress`
+and the Library tab went on showing the old percentage until a reload. This
+is the "wird nicht auf den anderen Tab übertragen" half.
+
+Two smaller ones in the same pass: `logManual` left `fromPage` unclamped, so a
+timer still running across a page-count correction produced sessions of minus
+two hundred pages that travelled into the totals; and `start()` used `??` on
+`currentPage`, so the first timed session on a book whose body begins at page
+17 credited you with the sixteen pages of front matter (`||` — 0 means "not
+started", which is how the UI has always read it).
+
+**`currentLocus` has no column on the wire.** `DeviceBookRow` in
+`sync/mapping.ts` carries no locus, and the merge writes device books with
+`put`, so every sync silently wiped the exact position a scan had stamped and
+dropped the card back to estimating from the page number. The merge now keeps
+the local locus when it still agrees with the incoming page — the same trust
+rule `recomputeBook` applies — which fixes it without a D1 migration. The
+*proper* fix is a `current_locus` column, plus `to_spine_index`/
+`to_word_index`/`to_percent` on `DeviceSessionRow`, which are missing for the
+same reason: a device session arriving fresh on another device loses its scan
+locus. Worth doing next time the schema moves.
+
+Not done: `soluna:changed` is a `CustomEvent` on `window`, so two real browser
+tabs of the app only learn about each other through a server round trip. A
+`BroadcastChannel` relay would close that.
+
+## Sub-sections in the contents (2026-09-13)
+
+Jan: "ich kann im reader nicht in subsubsections springen". Three separate
+things had to be true for that to work and none of them were — the chain was
+broken end to end, which is why it failed silently rather than badly.
+
+1. **`resolvePath` drops the fragment, and has to.** It answers "which file in
+   the zip", and a zip has no entry called `ch3.xhtml#part-two`. But
+   `readNav`/`readNcx` built the whole `TocEntry` out of its return value, so
+   the anchor was thrown away at parse time and every sub-section of a chapter
+   ended up as an identical entry. `fragmentOf` (in `epub/zip.ts`) takes it
+   separately; `TocEntry.fragment` carries it. The comment on `TocEntry.href`
+   claiming it "may include #fragment" had been untrue for as long as it had
+   been there.
+2. **The sanitiser stripped every `id`.** Even with a fragment in hand there
+   was nothing in the document to find. Anchors now survive as `data-anchor`,
+   not as `id`: a chapter's ids are the publisher's and the page's are ours,
+   and an EPUB containing `id="app"` answering a query meant for the shell is
+   a bug that surfaces somewhere else entirely. `data-anchor` is inert — no
+   CSS, no fragment navigation, no `getElementById`. Two traps found while
+   doing it: an anchor on a tag outside `ALLOWED` was lost with the wrapper
+   (a marker span is left behind now), and the empty-element sweep at the end
+   deleted `<a id="x"></a>` as empty, which is the *normal* shape of a
+   sub-section marker.
+3. **`goChapter` cannot re-enter the chapter you are in.** It works by setting
+   `spineIndex`, and setting state to the value it already holds renders
+   nothing — so every entry inside the current chapter did precisely nothing
+   when tapped. That is the shape the bug actually took for Jan. `goToc`
+   handles the same-chapter case directly: resolve the anchor against the
+   live DOM, `relayout`, and bank the session the same way a chapter jump
+   does so a leap to the end of a long chapter isn't credited as reading.
+
+`wordAtAnchor` (`engine/tokenize.ts`) turns an anchor into a word index,
+which is the only kind of position the reader can navigate to. It answers
+with the first word *at or after* the anchor, because an anchor is as often
+an empty `<a>` in front of a heading as a `<section>` around it —
+`compareDocumentPosition` treats both as FOLLOWING, so one rule covers both.
+
+The contents sheet also stopped lighting up every sub-section of the current
+chapter at once (`activeToc` is the deepest entry you are past, using the
+anchor word indices resolved when the chapter renders), the header now names
+that entry rather than the chapter, and entries with no target render as
+labels rather than as buttons that do nothing.
+
+**Verification.** `tests/` has no DOM, so `tests/toc.test.mts` covers the pure
+half (`fragmentOf` vs `resolvePath`). The sanitise → `data-anchor` →
+`wordAtAnchor` chain was checked against real markup under jsdom in a
+scratch harness, including the two traps above, an EPUB 2 `<a name>` anchor,
+and an id on a disallowed wrapper. That harness is not in the repo — adding
+jsdom as a devDependency is the obvious way to keep it, and would give
+`sanitize.ts` and `tokenize.ts` their first coverage at all.
+
+## Sync with library, by hand
+
+`useDevice.reconcile()` plus a button in the E-Reader header. The two shelves
+already reconcile at the moments someone thought of — a session logged, a
+page corrected, a chapter read — and that misses a card added on one device
+for a book imported on another, and everything else that gets two devices out
+of step. The only repair available before this was to edit a page number to
+no purpose just to make something recompute.
+
+It matches every unlinked card, then pushes both directions for every linked
+one, forward-only: this is a catch-up, not a correction, and it is never the
+right moment to move anyone backwards (the downward path belongs to
+`updateBook`'s rebase, above). Idempotent by construction — every step is one
+the app would have taken itself — and it kicks `syncNow()` afterwards,
+because "the shelf is behind the library" and "this device is behind the
+account" look identical from where the reader is standing.
+
+## No more page numbers (2026-09-13)
+
+Jan: "baue es so um dass der sync nur auf textstellen die gescannt werden
+basiert und keine seitenzahlen mehr auftauchen — das synchen klappt naemlich
+zu schlecht." He is right about the cause. Every number on the reader shelf
+was derived from three you typed by hand — total pages, the page the body
+starts on, the page you are on — and none of them could be checked. A Kobo
+counts pages by screenful, a paperback's count includes an index that is not
+the book, and correcting any of the three changed what every past session had
+meant. The sync was not failing at the merge; it was faithfully carrying a
+position nobody had a reason to believe.
+
+**The model.** A card holds a `locus` (spine index, word index, fraction) and
+a `locusAt` stamp, and the only thing that sets it is a scan — `ScanPanel` →
+`locatePassage` → a place in the text. A session holds the two loci it ran
+between, and `wordsBetween` is the first exact measurement of reading this app
+has ever had. `pages`, `startPage`, `currentPage`, `fromPage`, `toPage`,
+`pagesToWords`, `wordsPerPage`, `pagesPerHour`, `clampGeometry` and
+`ASSUMED_WORDS_PER_PAGE` are all gone.
+
+**The merge rule changed with it, and this is the part worth remembering.**
+Forward-only existed as a defence: a position that might be wrong should at
+least not be able to lose reading you had done. A scan needs no such defence —
+it is deliberate and it is exact — so both directions are now plain
+last-write-wins on `locusAt` vs `progress.updatedAt`. Two consequences: the
+`Rebase` machinery from `fac13f9` is gone, because there are no geometry
+corrections left to make; and turning back to re-read a chapter finally does
+what it says instead of being refused as a rewind. `logManual` stamps with
+`min(session.end, now)`, not `now`, so a session backfilled tonight for last
+Tuesday cannot displace this morning's scan.
+
+**Unlinked cards are a real state now, not a degraded one.** Without a linked
+library book there is no text to match a scan against, so such a card measures
+time and says so — on the card, in the detail sheet, in the add sheet, and in
+`remaining()`, which returns null rather than a projection off a guessed
+length. `rateableBooks` stopped reporting a made-up `words` for them too; the
+shelf already knows how to draw a book whose length it doesn't know.
+
+**Migration.** Dexie v7 converts once: `currentLocus` if the card had one,
+otherwise the fraction the old page numbers implied, with `locusAt` backdated
+to the row's `updatedAt` so anything the app has done since correctly counts
+as the later statement. A card never opened gets no position rather than 0%.
+`pageFraction()` lives in `db/index.ts` on purpose — a migration is the one
+place the old shape is still real, and keeping the arithmetic alive in
+`engine/device.ts` for code that runs once per device would be a museum.
+`tests/device-migration.test.mts` builds a v6 database by hand and opens the
+real schema on top of it.
+
+**D1: new tables, not new columns.** `worker/schema.sql` promises every
+statement is idempotent, and SQLite has no `alter table ... add column if not
+exists` — a table can be added safely for ever, a column cannot be added even
+once without the next deploy failing on it. So the shape arrives as
+`reader_books` / `reader_sessions`; `device_books` / `device_sessions` stay
+defined but dead, so a client build from before the change doesn't 500 on a
+missing table. **Each device migrates its own Dexie and re-pushes**, which
+means a device that never comes back online keeps only what it has locally.
+`reader_sessions.reader_book_id` is aliased to `device_book_id` on the way out
+so the wire row keeps its name. Drop the two dead tables once every device has
+been updated.
+
+`Session.pages` went too. It meant screenfuls for app reading and paper pages
+for reading elsewhere — two different things under one name, summed into the
+statistics tab. "Pages turned" there is "Words a day" now. The D1 column stays
+(`not null`, and dropping a column is the one change this schema file's
+idempotence cannot express) and is written as 0 for ever.
+
+**Deploy note:** `npm run deploy` runs `db:remote` first, so the new tables are
+created as part of it. Until that has run, sync will fail on the reader shelf.
+
 ## Stale branches
 
 `feat/page-scan`, `fix/missing-ratings-table`, `feat/device-sync`,
