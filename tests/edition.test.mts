@@ -229,8 +229,21 @@ const shelfLook = spineLook({
   language: 'de',
 });
 ok('a known book says so', shelfLook.real);
-eq('a Reclam is drawn in Reclam yellow',
-  shelfLook.background.toLowerCase().includes('#f2c900'), true);
+/* The cover in hand beats the series' house colour: `/penguin/` also
+   matches a Little Black Classic, and a shelf that drew that one orange
+   was guessing where it could have looked. The livery keeps its imprint
+   and its trim height, which the cover cannot say. */
+eq('a Reclam with a cover is drawn in the cover\'s own colour',
+  shelfLook.background.toLowerCase().includes('#8a3324'), true);
+eq('and not in a series pattern', shelfLook.pattern, 'plain');
+const noCover = spineLook({
+  rating,
+  dark: false,
+  edition: { key: 'k', publisher: 'Reclam', pageCount: 96 },
+  language: 'de',
+});
+eq('a Reclam without a cover is drawn in Reclam yellow',
+  noCover.background.toLowerCase().includes('#f2c900'), true);
 eq('and carries its imprint', shelfLook.imprint, 'Reclam');
 eq('and reads downwards', shelfLook.direction, 'down');
 ok('and stands shorter than a novel of unknown trim size',

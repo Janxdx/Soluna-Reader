@@ -304,15 +304,24 @@ export function spineLook(input: LookInput): SpineLook {
   });
   const height = resolvedHeightMm ? metrics.height : jitterHeight(rating);
 
-  const ground =
-    /* The livery wins over the cover's own colours, which sounds backwards
-       and is not: a series livery is the thing the spine *is*, while the
-       cover palette is an inference about what it might be. When a book is
-       a Penguin, drawing it in Penguin orange is not an approximation. */
-    livery?.ground ?? groundFrom(edition.palette) ?? moodColor(mood, dark);
-
-  const ink = livery?.ink ?? inkOn(ground);
-  const accent = livery?.accent ?? (edition.palette?.[1] ?? shade(ground, luma(ground) > 0.5 ? -0.35 : 0.35));
+  /* The cover's own colours win where there is a cover. This used to be
+     the other way round — a series livery is what a spine *is*, the cover
+     palette only an inference about it — and for a Penguin orange it made
+     no difference. But `/penguin/` also matches a Little Black Classic,
+     which is black and white, and the shelf drew it orange with a white
+     band: a guess in the publisher's house colours is still a guess, and
+     the cover in hand is not. So with a palette the livery keeps only what
+     the cover cannot say — its trim height and its imprint — and the face
+     is bound in the cover's colour with no series pattern over it (the
+     spine is cut from the cover image itself; see SpineWall). Without a
+     palette the livery still draws the whole face, as before. */
+  const fromCover = groundFrom(edition.palette);
+  const ground = fromCover ?? livery?.ground ?? moodColor(mood, dark);
+  const ink = fromCover ? inkOn(ground) : (livery?.ink ?? inkOn(ground));
+  const accent = fromCover
+    ? (edition.palette?.[1] ?? shade(ground, luma(ground) > 0.5 ? -0.35 : 0.35))
+    : (livery?.accent ?? shade(ground, luma(ground) > 0.5 ? -0.35 : 0.35));
+  const pattern: LiveryPattern = fromCover ? 'plain' : (livery?.pattern ?? 'plain');
 
   return {
     width: metrics.width,
@@ -322,7 +331,7 @@ export function spineLook(input: LookInput): SpineLook {
     ...stance(rating.title),
     ink,
     accent,
-    pattern: livery?.pattern ?? 'plain',
+    pattern,
     direction: spineDirection(input.language ?? edition.language),
     ...(livery?.imprint ? { imprint: livery.imprint } : {}),
     ...(livery ? { livery } : {}),

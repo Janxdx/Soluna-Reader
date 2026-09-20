@@ -83,6 +83,11 @@ straight through each other. `LEAN_MAX` is 1.3° for the same reason: the
 reference leans 2.5°, but its books are flat layers that just paint over
 one another.
 
+**The cover beats the livery** (`engine/spine.ts`): with a palette from
+the book's own cover, the livery keeps only its imprint and trim height.
+`/penguin/` also matches a Little Black Classic, which the shelf was
+drawing in orange with a white band.
+
 No schema change, so `npm run db:local` is not needed.
 
 ## How much longer, and how much today
