@@ -74,6 +74,15 @@ the row, hashed from the title like the height jitter so the shelf keeps
 its posture between launches. `SLOT_GAP` (2px) in `engine/shelf.ts` is
 counted into the row width; `.shelf-row { gap: 2px }` must agree.
 
+**One vanishing point for the wall, not one per row** (`engine/shelf.ts`):
+a row is fanned by where its books sit across the *container*, with the
+row centred (`.wall3d { align-items: center }`). Measured against the
+row's own width, a three-book last row was splayed to the full ±30°, and
+at 30° between neighbours the books' bodies — real slabs now — cut
+straight through each other. `LEAN_MAX` is 1.3° for the same reason: the
+reference leans 2.5°, but its books are flat layers that just paint over
+one another.
+
 No schema change, so `npm run db:local` is not needed.
 
 ## How much longer, and how much today

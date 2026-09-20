@@ -1671,6 +1671,9 @@ input[type='range']::-moz-range-thumb {
   --row-gap: 48px;
   display: flex;
   flex-direction: column;
+  /* rows sit centred: engine/shelf.ts fans every row around the wall's
+     centre, and assumes the row is placed there */
+  align-items: center;
   gap: var(--row-gap);
   padding-top: 6px;
 }

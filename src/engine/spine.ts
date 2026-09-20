@@ -198,9 +198,10 @@ function titleHash(s: string): number {
    same title hash as the height jitter and for the same reason — a shelf
    that re-shuffled its own posture on every launch would read as broken,
    not alive. Two thirds of books stand dead straight; the rest lean up to
-   ±2.4°, which is about where a lean stops being a lean and starts
-   being a fall. */
-const LEAN_MAX = 2.4;
+   ±1.3°. The reference goes to 2.5°, but its books are flat layers that
+   simply paint over one another; ours are real slabs, and a lean that
+   size cuts a visible seam into the neighbour. */
+const LEAN_MAX = 1.3;
 const PUSH_MAX = 8;
 export function stance(title: string): { lean: number; push: number } {
   const h = titleHash(`${title}·stance`);

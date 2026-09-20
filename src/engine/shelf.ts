@@ -32,7 +32,7 @@ export interface ShelfRow {
   width: number;
 }
 
-/** How far a spine turns, at the steepest a row ever asks for. Matches the
+/** How far a spine turns, at the steepest the wall ever asks for. Matches the
     reference's own numbers (see SHELF-3D.md §1) closely enough that a row
     of a dozen books reads as one shelf seen from one point, not a dozen
     books each rendered face-on. */
@@ -94,16 +94,27 @@ export function breakRows(
   }
   if (current.length > 0) rows.push(current);
 
+  /* One vanishing point for the whole wall, not one per row. A row's
+     books are fanned by where they sit across the *container*, with the
+     row centred in it — so a short last row of three books fans gently
+     around the middle, the same way the three middle books of a full row
+     do, instead of being splayed to the full ±30° over its own width.
+     That splay was not just ugly: with 30° between neighbours the books'
+     bodies, each a slab reaching back from its spine, cut straight
+     through each other a little way behind the shelf. */
   return rows.map((row) => {
     const rowWidth =
       row.reduce((sum, item) => sum + item.look.width, 0) + SLOT_GAP * (row.length - 1);
+    const span = Math.max(rowWidth, Number.isFinite(width) ? width : rowWidth);
     let x = 0;
     const books: Placed[] = row.map((item) => {
       const centre = x + item.look.width / 2;
       x += item.look.width + SLOT_GAP;
-      /* rowWidth is never 0 — a row always holds at least one spine of
-         positive width — so this never divides by zero. */
-      const t = (2 * centre) / rowWidth - 1;
+      /* the row is centred in the container (`.wall3d` aligns it so), so
+         a spine's offset from the row's centre is its offset from the
+         wall's; span is never 0 — a row always holds a spine of positive
+         width */
+      const t = (2 * (centre - rowWidth / 2)) / span;
       return { id: item.id, look: item.look, x: centre, ry: fanAngle(t) };
     });
     return { books, width: rowWidth };
