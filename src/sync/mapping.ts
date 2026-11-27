@@ -99,6 +99,11 @@ export interface DeviceBookRow {
   locus_word: number | null;
   locus_percent: number | null;
   locus_at: number | null;
+  /* A paper card's own page count and page, kept server-side in a side
+     table (worker/schema.sql). Optional on the wire: a tombstone carries
+     neither, and the server leaves the side row alone when they are absent. */
+  paper_pages?: number | null;
+  paper_page?: number | null;
   updated_at: number;
   deleted: boolean;
   synced_at?: string;
@@ -119,6 +124,9 @@ export interface DeviceSessionRow {
   to_word: number | null;
   to_percent: number | null;
   words: number;
+  /* page numbers at either end, for a paper card; see DeviceBookRow */
+  paper_from?: number | null;
+  paper_to?: number | null;
   mirror_uid: string | null;
   note: string | null;
   updated_at: number;
@@ -251,6 +259,8 @@ export const deviceBookToRow = (b: DeviceBookRecord, userId: string): DeviceBook
   locus_word: b.locus?.wordIndex ?? null,
   locus_percent: b.locus?.percent ?? null,
   locus_at: b.locusAt ?? null,
+  paper_pages: b.paperPages ?? null,
+  paper_page: b.paperPage ?? null,
   updated_at: b.updatedAt,
   deleted: false,
 });
@@ -275,6 +285,7 @@ export const rowToDeviceBook = (r: DeviceBookRow): DeviceBookRecord => ({
         locusAt: r.locus_at ?? r.updated_at,
       }
     : {}),
+  ...(r.paper_pages != null ? { paperPages: r.paper_pages, paperPage: r.paper_page ?? 0 } : {}),
   updatedAt: r.updated_at,
 });
 
@@ -295,6 +306,8 @@ export const deviceSessionToRow = (
   to_word: s.to?.wordIndex ?? null,
   to_percent: s.to?.percent ?? null,
   words: Math.round(s.words),
+  paper_from: s.paperFrom ?? null,
+  paper_to: s.paperTo ?? null,
   mirror_uid: s.mirrorUid ?? null,
   note: s.note ?? null,
   updated_at: s.updatedAt,
@@ -314,6 +327,7 @@ export const rowToDeviceSession = (r: DeviceSessionRow): DeviceSessionRecord => 
     ? { to: { spineIndex: r.to_spine ?? 0, wordIndex: r.to_word ?? 0, percent: r.to_percent } }
     : {}),
   words: r.words,
+  ...(r.paper_to != null ? { paperFrom: r.paper_from ?? 0, paperTo: r.paper_to } : {}),
   ...(r.mirror_uid ? { mirrorUid: r.mirror_uid } : {}),
   ...(r.note ? { note: r.note } : {}),
   updatedAt: r.updated_at,

@@ -312,6 +312,32 @@ create table if not exists reader_sessions (
 create index if not exists reader_sessions_seq_idx on reader_sessions (user_id, row_seq);
 create index if not exists device_sessions_book_idx on device_sessions (user_id, device_book_id);
 
+-- ── paper pages ────────────────────────────────────────────────────
+--
+-- A reader card with no library book behind it may be counted in its own
+-- printed pages (see `countsPages` in src/engine/device.ts). Those numbers
+-- belong on `reader_books` / `reader_sessions`, and arrive as 1:1 side
+-- tables instead for the reason given above: a column cannot be added
+-- idempotently, a table can. They carry no `row_seq` and no `deleted` of
+-- their own — they ride on their parent row's, written in the same batch
+-- and read back through a left join, so to the wire they are simply two
+-- more fields on the row they extend.
+create table if not exists reader_book_paper (
+  user_id text    not null references users(id) on delete cascade,
+  id      text    not null,
+  pages   integer,
+  page    integer,
+  primary key (user_id, id)
+);
+
+create table if not exists reader_session_paper (
+  user_id   text    not null references users(id) on delete cascade,
+  uid       text    not null,
+  from_page integer,
+  to_page   integer,
+  primary key (user_id, uid)
+);
+
 -- ── bookmarks ──────────────────────────────────────────────────────
 create table if not exists bookmarks (
   user_id     text    not null references users(id) on delete cascade,

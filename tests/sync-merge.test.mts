@@ -349,6 +349,26 @@ await merge({
     JSON.stringify(got));
 }
 
+/* Paper page counts ride on the same rows, through a side table on the
+   server — to the wire they are two more fields. */
+await merge({
+  ...emptyChanges(),
+  deviceBooks: [{ ...cardRow, id: 'card-3', locus_spine: null, locus_word: null, locus_percent: null, locus_at: null, paper_pages: 320, paper_page: 88 }],
+  deviceSessions: [{
+    user_id: 'u1', uid: 'sess-p', device_book_id: 'card-3', start_at: 10, end_at: 20, ms: 10,
+    from_spine: null, from_word: null, from_percent: null, to_spine: null, to_word: null, to_percent: null,
+    words: 0, paper_from: 60, paper_to: 88, mirror_uid: null, note: null, updated_at: 10, deleted: false,
+  }],
+});
+{
+  const card = await db.deviceBooks.get('card-3');
+  const sess = await db.deviceSessions.where('uid').equals('sess-p').first();
+  check('a paper card arrives with its pages',
+    card?.paperPages === 320 && card?.paperPage === 88 && card?.locus === undefined, JSON.stringify(card));
+  check('and its session with both page numbers',
+    sess?.paperFrom === 60 && sess?.paperTo === 88, JSON.stringify(sess));
+}
+
 check('sync starts idle', useSync.getState().status === 'idle');
 
 console.log(fails === 0 ? '\nALL PASS' : `\n${fails} FAILED`);

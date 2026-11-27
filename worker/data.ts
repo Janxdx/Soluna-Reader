@@ -72,11 +72,25 @@ export async function pull(env: Env, user: User, cursor: number): Promise<PullRe
       q('progress'),
       q('read_sessions'),
       q('bookmarks'),
-      q('reader_books'),
+      /* Paper page counts live in side tables (see schema.sql) and are
+         joined back on here, so the wire row does not know they are kept
+         apart. */
+      env.DB.prepare(
+        `select b.*, p.pages as paper_pages, p.page as paper_page
+           from reader_books b
+           left join reader_book_paper p on p.user_id = b.user_id and p.id = b.id
+          where b.user_id = ? and b.row_seq > ? order by b.row_seq`
+      ).bind(user.id, cursor),
       /* the table names the column for the table it points at; the wire row
          has been `device_book_id` since before the shelf was renamed, and
          renaming it there would be a second migration for no gain */
-      q('reader_sessions', '*, reader_book_id as device_book_id'),
+      env.DB.prepare(
+        `select s.*, s.reader_book_id as device_book_id,
+                p.from_page as paper_from, p.to_page as paper_to
+           from reader_sessions s
+           left join reader_session_paper p on p.user_id = s.user_id and p.uid = s.uid
+          where s.user_id = ? and s.row_seq > ? order by s.row_seq`
+      ).bind(user.id, cursor),
       q('ratings'),
       q('settings'),
     ]);
@@ -315,6 +329,13 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
         seq
       )
     );
+    /* Only when the client sent the fields at all. A build from before
+       paper pages omits them, and writing its silence as nulls would wipe
+       the page count another device had set. Guarded by the parent's
+       updated_at for the same reason the parent upsert is. */
+    if ('paper_pages' in b && !b.deleted) {
+      stmts.push(paperBookStmt(env, uid, b));
+    }
   }
 
   for (const s of changes.deviceSessions ?? []) {
@@ -356,6 +377,9 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
         seq
       )
     );
+    if ('paper_to' in s && !s.deleted) {
+      stmts.push(paperSessionStmt(env, uid, s));
+    }
   }
 
   for (const r of changes.ratings ?? []) {
@@ -429,4 +453,33 @@ export async function forgetBookFiles(env: Env, user: User, bookId: string): Pro
     `${user.id}/${bookId}.epub`,
     `${user.id}/${bookId}.cover`,
   ]);
+}
+
+/* ── paper pages, beside the reader shelf ────────────────────────────
+
+   Written only when the parent row was — the `exists` clause repeats the
+   parent upsert's own `updated_at` guard, so a stale push cannot rewrite
+   the page count any more than it can rewrite the title. */
+
+const optInt = (v: unknown): number | null =>
+  v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v));
+
+function paperBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
+  return env.DB.prepare(
+    `insert into reader_book_paper (user_id, id, pages, page)
+       select ?, ?, ?, ?
+        where exists (select 1 from reader_books
+                       where user_id = ? and id = ? and updated_at = ?)
+     on conflict(user_id, id) do update set pages = excluded.pages, page = excluded.page`
+  ).bind(uid, str(b.id), optInt(b.paper_pages), optInt(b.paper_page), uid, str(b.id), num(b.updated_at));
+}
+
+function paperSessionStmt(env: Env, uid: string, s: Row): D1PreparedStatement {
+  return env.DB.prepare(
+    `insert into reader_session_paper (user_id, uid, from_page, to_page)
+       select ?, ?, ?, ?
+        where exists (select 1 from reader_sessions
+                       where user_id = ? and uid = ? and updated_at = ?)
+     on conflict(user_id, uid) do update set from_page = excluded.from_page, to_page = excluded.to_page`
+  ).bind(uid, str(s.uid), optInt(s.paper_from), optInt(s.paper_to), uid, str(s.uid), num(s.updated_at));
 }
