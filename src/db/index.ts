@@ -117,6 +117,15 @@ export interface DeviceBookRecord {
       newer than a chapter you read in the app since. This is the whole of
       the merge rule between the two shelves: the later statement wins. */
   locusAt?: number;
+
+  /** A printed book's own page count, typed in when the card was added.
+      Only ever used on a card with no library book behind it — paper read
+      as paper, measured in its own pages and never translated into a
+      position in the app's text. That translation is what the locus model
+      above replaced, and it stays replaced: these numbers do not cross. */
+  paperPages?: number;
+  /** the page you are on, out of `paperPages` */
+  paperPage?: number;
 }
 
 export interface DeviceSessionRecord {
@@ -134,6 +143,10 @@ export interface DeviceSessionRecord {
       Either may be absent: time on an unlinked book still counts. */
   from?: Locus;
   to?: Locus;
+  /** Page numbers at either end, for a card counted in paper pages — see
+      `DeviceBookRecord.paperPages`. Independent of `from`/`to`. */
+  paperFrom?: number;
+  paperTo?: number;
   /** words between the two, 0 when there is no book to measure against */
   words: number;
   /** uid of the mirrored library session, so an edit updates rather than duplicates */

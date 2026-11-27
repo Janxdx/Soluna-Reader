@@ -167,5 +167,45 @@ check('tombstones written for sync',
   (await db.tombstones.toArray()).length === 4,
   JSON.stringify((await db.tombstones.toArray()).map((t: any) => t.key)));
 
+/* ── 8 ─ paper, counted in its own pages, and kept to itself ──────── */
+
+/* Same title and author as the library book: a page-counted card must
+   still not link, because linking would swap the pages for a scan. */
+const paperId = await useDevice.getState().addBook({
+  title: 'The Dispossessed',
+  author: 'Ursula K. Le Guin',
+  paperPages: 320,
+  paperPage: 40,
+});
+let paper = (await db.deviceBooks.get(paperId))!;
+check('a page-counted card is not auto-linked', paper.bookId === undefined, String(paper.bookId));
+check('and keeps its pages', paper.paperPages === 320 && paper.paperPage === 40);
+check('autoLink leaves it alone too', (await useDevice.getState().autoLink()) === 0);
+
+const libBefore = await db.progress.get('lib1');
+await useDevice.getState().start(paperId);
+await useDevice.getState().finish(undefined, '', 72);
+paper = (await db.deviceBooks.get(paperId))!;
+check('the page you stopped on becomes your place', paper.paperPage === 72, String(paper.paperPage));
+const paperSessions = await db.deviceSessions.where('deviceBookId').equals(paperId).toArray();
+check('the session carries both ends',
+  paperSessions.length === 1 && paperSessions[0].paperFrom === 40 && paperSessions[0].paperTo === 72,
+  JSON.stringify(paperSessions.map((s: any) => [s.paperFrom, s.paperTo])));
+check('and has no locus — pages are not text positions', paper.locus === undefined);
+const libAfter = await db.progress.get('lib1');
+check('the library did not move', JSON.stringify(libBefore) === JSON.stringify(libAfter));
+
+/* Backfilling an older session must not wind the page back. */
+await useDevice.getState().logManual({
+  deviceBookId: paperId, start: Date.now() - 5 * 86_400_000, ms: 1_800_000, paperFrom: 10, paperTo: 30,
+});
+paper = (await db.deviceBooks.get(paperId))!;
+check('a backfilled session leaves the page where it is', paper.paperPage === 72, String(paper.paperPage));
+
+await useDevice.getState().setPage(paperId, 999);
+paper = (await db.deviceBooks.get(paperId))!;
+check('a page past the end is clamped and finishes the book',
+  paper.paperPage === 320 && paper.finishedAt != null, String(paper.paperPage));
+
 console.log(fails === 0 ? '\nALL PASS' : `\n${fails} FAILURES`);
 process.exit(fails ? 1 : 0);

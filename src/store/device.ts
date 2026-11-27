@@ -31,7 +31,15 @@ import {
   type DeviceBookRecord,
   type DeviceSessionRecord,
 } from '../db';
-import { findMatch, percentToLocus, wordsBetween, type Locus } from '../engine/device';
+import {
+  clampPage,
+  countsPages,
+  findMatch,
+  percentToLocus,
+  validPages,
+  wordsBetween,
+  type Locus,
+} from '../engine/device';
 import type { Session } from '../engine/stats';
 import { useLibrary } from './library';
 
@@ -55,6 +63,8 @@ export interface TimerState {
   runningSince: number | null;
   /** where the book stood when the timer started, if it stood anywhere */
   from?: Locus;
+  /** the page it stood on, for a card counted in paper pages */
+  paperFrom?: number;
 }
 
 export const elapsedOf = (t: TimerState | null, now = Date.now()): number =>
@@ -85,6 +95,9 @@ interface DeviceState {
 
   /** say where you are, from a scan. The one way a position is ever set. */
   setPosition(id: string, locus: Locus): Promise<void>;
+  /** say which page you are on — only for a card counted in paper pages,
+      and only ever on that card: see `countsPages` in engine/device.ts */
+  setPage(id: string, page: number): Promise<void>;
 
   start(deviceBookId: string): Promise<void>;
   pause(): Promise<void>;
@@ -92,7 +105,7 @@ interface DeviceState {
   discard(): Promise<void>;
   /** `to` is the scan that ended the session; without one the session is
       time only, which is a real and common thing for it to be */
-  finish(to?: Locus, note?: string): Promise<void>;
+  finish(to?: Locus, note?: string, paperTo?: number): Promise<void>;
 
   /** backfill a session you forgot to time */
   logManual(input: {
@@ -101,6 +114,8 @@ interface DeviceState {
     ms: number;
     from?: Locus;
     to?: Locus;
+    paperFrom?: number;
+    paperTo?: number;
     note?: string;
   }): Promise<void>;
   removeSession(id: number): Promise<void>;
@@ -146,9 +161,14 @@ export const useDevice = create<DeviceState>((set, get) => ({
       hue: Math.floor(Math.random() * 360),
     };
 
-    if (input.bookId) {
-      /* Picked from the library in the add sheet — the choice is the
-         reader's, so it is taken as given and pinned, not re-guessed. */
+    if (!input.bookId && validPages(input.paperPages)) {
+      /* Counted in its own pages, so it is not looked for in the library:
+         a paperback you have chosen to track by page number is not the
+         EPUB of the same title, and linking it would silently swap the
+         pages you asked for for a scan you did not. */
+      record.paperPages = input.paperPages;
+      record.paperPage = clampPage(input.paperPage ?? 0, input.paperPages);
+    } else if (input.bookId) {
       record.bookId = input.bookId;
       if (input.linkPinned) record.linkPinned = true;
     } else {
@@ -203,6 +223,20 @@ export const useDevice = create<DeviceState>((set, get) => ({
     changed();
   },
 
+  async setPage(id, page) {
+    const book = await db.deviceBooks.get(id);
+    if (!book || !countsPages(book)) return;
+    const pages = book.paperPages as number;
+    const paperPage = clampPage(page, pages);
+    await db.deviceBooks.update(id, {
+      paperPage,
+      updatedAt: Date.now(),
+      ...(paperPage >= pages ? { finishedAt: Date.now() } : {}),
+    });
+    await get().load();
+    changed();
+  },
+
   async removeBook(id) {
     await deleteDeviceBook(id);
     if (get().timer?.deviceBookId === id) await writeTimer(null);
@@ -230,7 +264,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
     const books = await db.deviceBooks.toArray();
     let linked = 0;
     for (const b of books) {
-      if (b.bookId || b.linkPinned) continue;
+      if (b.bookId || b.linkPinned || countsPages(b)) continue;
       const match = findMatch(b, candidates);
       if (!match) continue;
       await db.deviceBooks.update(b.id, { bookId: match, updatedAt: Date.now() });
@@ -291,6 +325,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
          another device moves the card while you are reading, the distance
          is still the one you actually read. */
       from: book?.locus,
+      ...(book && countsPages(book) ? { paperFrom: book.paperPage ?? 0 } : {}),
     };
     await writeTimer(timer);
     set({ timer, lastSync: null });
@@ -317,7 +352,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
     set({ timer: null });
   },
 
-  async finish(to, note) {
+  async finish(to, note, paperTo) {
     const t = get().timer;
     if (!t) return;
     const ms = elapsedOf(t);
@@ -329,15 +364,19 @@ export const useDevice = create<DeviceState>((set, get) => ({
       ms,
       from: t.from,
       to,
+      ...(paperTo != null ? { paperFrom: t.paperFrom ?? 0, paperTo } : {}),
       note,
     });
   },
 
   /* ── recording ───────────────────────────────────────────────── */
 
-  async logManual({ deviceBookId, start, ms, from, to, note }) {
+  async logManual({ deviceBookId, start, ms, from, to, paperFrom, paperTo, note }) {
     const book = await db.deviceBooks.get(deviceBookId);
     if (!book) return;
+
+    const paged = countsPages(book) && paperTo != null;
+    const pages = book.paperPages ?? 0;
 
     const record: DeviceSessionRecord = {
       uid: uid(),
@@ -347,6 +386,12 @@ export const useDevice = create<DeviceState>((set, get) => ({
       ms: Math.max(0, Math.round(ms)),
       ...(from ? { from } : {}),
       ...(to ? { to } : {}),
+      ...(paged
+        ? {
+            paperFrom: clampPage(paperFrom ?? book.paperPage ?? 0, pages),
+            paperTo: clampPage(paperTo, pages),
+          }
+        : {}),
       words: 0, // filled by the reconciler, which knows the linked book
       note: note?.trim() || undefined,
       updatedAt: Date.now(),
@@ -369,6 +414,24 @@ export const useDevice = create<DeviceState>((set, get) => ({
         updatedAt: record.updatedAt,
         ...(to.percent >= FINISHED ? { finishedAt: Date.now() } : {}),
       });
+    }
+
+    /* The page a session ended on is where you are — unless a session
+       that ended later already said otherwise. Backfilling last Tuesday
+       must not wind the bookmark back from where you are tonight. */
+    if (paged && record.paperTo != null) {
+      const later = await db.deviceSessions
+        .where('deviceBookId')
+        .equals(deviceBookId)
+        .filter((s) => s.uid !== record.uid && s.paperTo != null && s.end > record.end)
+        .count();
+      if (!later) {
+        await db.deviceBooks.update(deviceBookId, {
+          paperPage: record.paperTo,
+          updatedAt: Date.now(),
+          ...(record.paperTo >= pages ? { finishedAt: Date.now() } : {}),
+        });
+      }
     }
 
     const receipt = await recomputeBook(deviceBookId);
