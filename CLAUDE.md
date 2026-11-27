@@ -713,6 +713,39 @@ idempotence cannot express) and is written as 0 for ever.
 **Deploy note:** `npm run deploy` runs `db:remote` first, so the new tables are
 created as part of it. Until that has run, sync will fail on the reader shelf.
 
+## A book from outside the app, by ISBN (2026-11-27)
+
+The "Not in my library" half of the add sheet on the E-Reader tab takes an
+optional ISBN. `POST /api/isbn` (`lookupIsbn` in `worker/editions.ts`) asks
+Open Library's `api/books?jscmd=data` and Google's `q=isbn:` together and
+returns title, author, publisher, year, page count, language and a cover.
+`normalizeIsbn` in `engine/edition.ts` validates the check digit and folds
+ISBN-10 into ISBN-13 on both ends; `tests/edition.test.mts` pins it.
+
+Three things not to re-derive:
+
+- **This is the one lookup that fetches a cover**, deliberately against the
+  "the cover is always the EPUB's own" rule — that rule exists because the
+  EPUB's cover is on the device, and a book read outside the app has no
+  EPUB. Stored in R2 as `editions/isbn-<13>.cover`, served by the existing
+  same-origin `editionCover` route so the canvas can read its palette.
+  `recordFor` in `meta/editions.ts` downloads a `coverPath` **only when it
+  starts with `isbn-`**: D1 rows from before EXTRACT_VERSION 4 still carry
+  retired title-search covers, and those must stay retired.
+- **Cached under `isbn:<13>` always, and under the title/author key only
+  when that key has no real answer.** The cache is shared across readers,
+  and one reader's ISBN is one edition among several — it may fill a gap,
+  not overwrite what a title search settled for everyone.
+- **The reader's typed title wins.** The lookup fills the boxes; if they are
+  edited before adding, `useEditions.adopt` copies the row under the key
+  the final strings spell, so the shelf and the card still find it.
+
+Counted against `RL_LOOKUP` like `/api/lookup`. Language comes from Google;
+when Google has nothing, one extra Open Library edition request supplies it.
+Unkeyed Google requests share a global quota that is often exhausted — set
+`GOOGLE_BOOKS_KEY` if German editions come back thin. No schema change, so
+`npm run db:local` is not needed.
+
 ## Stale branches
 
 `feat/page-scan`, `fix/missing-ratings-table`, `feat/device-sync`,
