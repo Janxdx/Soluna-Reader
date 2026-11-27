@@ -746,6 +746,42 @@ Unkeyed Google requests share a global quota that is often exhausted — set
 `GOOGLE_BOOKS_KEY` if German editions come back thin. No schema change, so
 `npm run db:local` is not needed.
 
+## Paper pages, for a book read outside the app (2026-11-27)
+
+Jan wants a book added under "Not in my library" to be counted in its own
+pages again — page count when it is added (pre-filled from the ISBN lookup),
+the page you stopped on after each session. This does **not** reverse "No
+more page numbers": that section abandoned pages as a *bridge* into the
+app's text. These pages never cross. A card counts pages only while it has
+no library book (`countsPages` in `engine/device.ts`); its pages set no
+locus, move no library progress, count no words, and such a card is skipped
+by `addBook`'s matcher and by `autoLink`. Linking it by hand puts it back on
+the scan model and the page fields lie dormant. Connecting paper progress to
+the app's text is an open problem Jan has no answer for yet — don't attempt
+it unasked.
+
+- `DeviceBookRecord.paperPages`/`paperPage`, `DeviceSessionRecord.paperFrom`
+  /`paperTo`. Deliberately not `pages`/`fromPage`, the names the Dexie v7
+  migration deletes.
+- Pace and "left" come from this book's own sessions in pages/hour
+  (`paperRemaining`), reusing `remaining()`'s recency weighting.
+- A backfilled session only moves the card's page if no session that ended
+  later has a page — the paper version of "a backfill can't displace this
+  morning's scan".
+- **D1: side tables `reader_book_paper` / `reader_session_paper`**, 1:1 with
+  their parent rows, for the usual reason (a column can't be added
+  idempotently). No `row_seq` of their own: written in the same push batch,
+  guarded by `exists (... updated_at = ?)` so a stale push can't rewrite
+  them, and left-joined back in `pull`, so on the wire they are just
+  `paper_pages`/`paper_page`/`paper_from`/`paper_to`. The push only writes
+  them when the client *sent* the fields — an older build's silence must not
+  null out another device's page count.
+- Statistics: paper sessions count time, not words. "Words a day" is
+  unchanged.
+
+**Schema change:** `npm run db:local` for local dev; `npm run deploy` applies
+remote. Until it has, `/api/pull` fails on the missing join table.
+
 ## Stale branches
 
 `feat/page-scan`, `fix/missing-ratings-table`, `feat/device-sync`,
