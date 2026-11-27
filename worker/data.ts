@@ -76,9 +76,10 @@ export async function pull(env: Env, user: User, cursor: number): Promise<PullRe
          joined back on here, so the wire row does not know they are kept
          apart. */
       env.DB.prepare(
-        `select b.*, p.pages as paper_pages, p.page as paper_page
+        `select b.*, p.pages as paper_pages, p.page as paper_page, i.isbn as isbn
            from reader_books b
            left join reader_book_paper p on p.user_id = b.user_id and p.id = b.id
+           left join reader_book_isbn i on i.user_id = b.user_id and i.id = b.id
           where b.user_id = ? and b.row_seq > ? order by b.row_seq`
       ).bind(user.id, cursor),
       /* the table names the column for the table it points at; the wire row
@@ -336,6 +337,9 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
     if ('paper_pages' in b && !b.deleted) {
       stmts.push(paperBookStmt(env, uid, b));
     }
+    if ('isbn' in b && !b.deleted) {
+      stmts.push(isbnBookStmt(env, uid, b));
+    }
   }
 
   for (const s of changes.deviceSessions ?? []) {
@@ -472,6 +476,17 @@ function paperBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
                        where user_id = ? and id = ? and updated_at = ?)
      on conflict(user_id, id) do update set pages = excluded.pages, page = excluded.page`
   ).bind(uid, str(b.id), optInt(b.paper_pages), optInt(b.paper_page), uid, str(b.id), num(b.updated_at));
+}
+
+function isbnBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
+  const isbn = typeof b.isbn === 'string' && /^\d{13}$/.test(b.isbn) ? b.isbn : null;
+  return env.DB.prepare(
+    `insert into reader_book_isbn (user_id, id, isbn)
+       select ?, ?, ?
+        where exists (select 1 from reader_books
+                       where user_id = ? and id = ? and updated_at = ?)
+     on conflict(user_id, id) do update set isbn = excluded.isbn`
+  ).bind(uid, str(b.id), isbn, uid, str(b.id), num(b.updated_at));
 }
 
 function paperSessionStmt(env: Env, uid: string, s: Row): D1PreparedStatement {

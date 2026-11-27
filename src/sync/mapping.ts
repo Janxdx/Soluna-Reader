@@ -104,6 +104,8 @@ export interface DeviceBookRow {
      neither, and the server leaves the side row alone when they are absent. */
   paper_pages?: number | null;
   paper_page?: number | null;
+  /* the copy's ISBN, likewise in a side table and likewise optional */
+  isbn?: string | null;
   updated_at: number;
   deleted: boolean;
   synced_at?: string;
@@ -261,6 +263,7 @@ export const deviceBookToRow = (b: DeviceBookRecord, userId: string): DeviceBook
   locus_at: b.locusAt ?? null,
   paper_pages: b.paperPages ?? null,
   paper_page: b.paperPage ?? null,
+  isbn: b.isbn ?? null,
   updated_at: b.updatedAt,
   deleted: false,
 });
@@ -286,6 +289,7 @@ export const rowToDeviceBook = (r: DeviceBookRow): DeviceBookRecord => ({
       }
     : {}),
   ...(r.paper_pages != null ? { paperPages: r.paper_pages, paperPage: r.paper_page ?? 0 } : {}),
+  ...(r.isbn ? { isbn: r.isbn } : {}),
   updatedAt: r.updated_at,
 });
 

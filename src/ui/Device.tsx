@@ -19,7 +19,7 @@
    scan against, so it can measure time and nothing else. That is said
    plainly wherever it applies rather than papered over with an estimate. */
 
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { elapsedOf, useDevice } from '../store/device';
 import { useLibrary } from '../store/library';
 import { useSync } from '../sync/sync';
@@ -229,6 +229,39 @@ export function Device() {
   useEffect(() => {
     if (!loaded) void load();
   }, [loaded, load]);
+
+  /* The cover of a book added by ISBN, on every device.
+
+     The edition row — cover bytes and all — lives in this device's Dexie
+     and never syncs; the card's ISBN does. So a device that has the card
+     but not the row asks for it by ISBN. That costs one round trip to our
+     own Worker: the answer, and the cover in R2, were cached the first
+     time, and no catalogue is asked again.
+
+     And the other way round: a card added before the ISBN travelled with
+     it has none, but the device that added it still holds the row that
+     names it. Copy it onto the card so the next sync carries it. */
+  const askedIsbn = useRef(new Set<string>());
+  useEffect(() => {
+    if (!loaded) return;
+    void (async () => {
+      for (const b of books) {
+        if (b.bookId) continue;
+        const key = editionKey(b.title, b.author);
+        const row = editionsByKey[key];
+        if (!b.isbn) {
+          if (row?.data.isbn && row.data.coverPath?.startsWith('isbn-')) {
+            await updateBook(b.id, { isbn: row.data.isbn });
+          }
+          continue;
+        }
+        if (row?.cover || askedIsbn.current.has(b.id)) continue;
+        askedIsbn.current.add(b.id);
+        const result = await lookupIsbn(b.isbn);
+        if ('record' in result) await adoptEdition(result.record, b.title, b.author);
+      }
+    })();
+  }, [loaded, books, editionsByKey, updateBook, adoptEdition]);
 
   /* one repaint a second while a session runs, and none at all otherwise */
   useEffect(() => {
@@ -463,7 +496,7 @@ export function Device() {
         onClose={() => setAdding(false)}
         onAdd={async ({ edition, ...input }) => {
           if (edition) await adoptEdition(edition, input.title, input.author);
-          await addBook(input);
+          await addBook({ ...input, ...(edition?.data.isbn ? { isbn: edition.data.isbn } : {}) });
           setAdding(false);
         }}
       />

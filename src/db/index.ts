@@ -126,6 +126,10 @@ export interface DeviceBookRecord {
   paperPages?: number;
   /** the page you are on, out of `paperPages` */
   paperPage?: number;
+  /** ISBN-13 of the copy, when it was added by ISBN. Synced so that every
+      device can fetch the same cover and facts from the server's cache —
+      the edition row itself never leaves the device that looked it up. */
+  isbn?: string;
 }
 
 export interface DeviceSessionRecord {

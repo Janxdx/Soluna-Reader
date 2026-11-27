@@ -740,6 +740,15 @@ Three things not to re-derive:
   edited before adding, `useEditions.adopt` copies the row under the key
   the final strings spell, so the shelf and the card still find it.
 
+**The cover reaches other devices through the card's ISBN, not the row.**
+The edition row (cover bytes included) is Dexie-only and never syncs, so the
+first cut showed the cover on the device that added the book and nowhere
+else. `DeviceBookRecord.isbn` now syncs (side table `reader_book_isbn`, same
+pattern as the paper tables), and the E-Reader tab asks `/api/isbn` for any
+unlinked card with an ISBN but no cover locally — a server cache hit plus an
+R2 read, no catalogue. Cards added before that get the ISBN copied over from
+the local edition row on the device that added them.
+
 Counted against `RL_LOOKUP` like `/api/lookup`. Language comes from Google;
 when Google has nothing, one extra Open Library edition request supplies it.
 Unkeyed Google requests share a global quota that is often exhausted — set

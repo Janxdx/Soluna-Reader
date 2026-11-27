@@ -338,6 +338,15 @@ create table if not exists reader_session_paper (
   primary key (user_id, uid)
 );
 
+-- The ISBN a reader card was added by, so a second device can fetch the
+-- same cover from the edition cache. Same 1:1 side-table pattern as above.
+create table if not exists reader_book_isbn (
+  user_id text not null references users(id) on delete cascade,
+  id      text not null,
+  isbn    text,
+  primary key (user_id, id)
+);
+
 -- ── bookmarks ──────────────────────────────────────────────────────
 create table if not exists bookmarks (
   user_id     text    not null references users(id) on delete cascade,

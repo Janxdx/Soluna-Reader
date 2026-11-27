@@ -159,6 +159,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
       addedAt: now,
       updatedAt: now,
       hue: Math.floor(Math.random() * 360),
+      ...(input.isbn ? { isbn: input.isbn } : {}),
     };
 
     if (!input.bookId && validPages(input.paperPages)) {
