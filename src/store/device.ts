@@ -146,9 +146,16 @@ export const useDevice = create<DeviceState>((set, get) => ({
       hue: Math.floor(Math.random() * 360),
     };
 
-    // link on the way in, so the first scan already knows what to search
-    const match = findMatch(record, libraryCandidates());
-    if (match) record.bookId = match;
+    if (input.bookId) {
+      /* Picked from the library in the add sheet — the choice is the
+         reader's, so it is taken as given and pinned, not re-guessed. */
+      record.bookId = input.bookId;
+      if (input.linkPinned) record.linkPinned = true;
+    } else {
+      // link on the way in, so the first scan already knows what to search
+      const match = findMatch(record, libraryCandidates());
+      if (match) record.bookId = match;
+    }
 
     await db.deviceBooks.put(record);
 
