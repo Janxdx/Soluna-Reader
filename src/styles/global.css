@@ -2758,3 +2758,233 @@ input[type='range']::-moz-range-thumb {
     transition-duration: 1ms !important;
   }
 }
+
+/* ─── goals ──────────────────────────────────────────────────────── */
+.goal-year {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  margin-left: calc(-1 * var(--s3));
+}
+.goal-year .icon-btn {
+  width: 30px;
+  height: 30px;
+}
+.goal-year .icon-btn:disabled {
+  opacity: 0.3;
+}
+.goal-year .icon-btn.flip svg {
+  transform: scaleX(-1);
+}
+
+.goal-stepper {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s1);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-1);
+}
+.goal-stepper .icon-btn:disabled {
+  opacity: 0.3;
+}
+.goal-stepper label {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+}
+.goal-stepper input {
+  width: 3ch;
+  text-align: center;
+  font-family: var(--font-num);
+  font-size: 22px;
+  font-weight: 620;
+  letter-spacing: -0.03em;
+  background: none;
+  border: 0;
+  color: var(--ink);
+  outline: none;
+}
+.goal-stepper span {
+  font-size: 12px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+/* the year as one bar, with a tick where an even pace would be today */
+.goal-bar {
+  position: relative;
+  height: 10px;
+  border-radius: 6px;
+  background: var(--line);
+}
+.goal-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 6px;
+  background: var(--accent);
+  animation: grow 700ms var(--ease-out) both;
+}
+.goal-bar b {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--ink-2);
+}
+
+.goal-months {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--s2);
+}
+.goal-months > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.goal-months .col {
+  position: relative;
+  width: 100%;
+  max-width: 34px;
+  height: 92px;
+  display: flex;
+  align-items: flex-end;
+  border-radius: 6px;
+  background: var(--surface-2, var(--line));
+}
+.goal-months .col i {
+  display: block;
+  width: 100%;
+  border-radius: 6px;
+  background: var(--accent);
+}
+/* the monthly pace the goal asks for */
+.goal-months .col b {
+  position: absolute;
+  left: -3px;
+  right: -3px;
+  height: 0;
+  border-top: 1px dashed var(--ink-3);
+}
+.goal-months .n {
+  font-family: var(--font-num);
+  font-size: 12px;
+  font-weight: 600;
+  min-height: 1em;
+}
+.goal-months .m {
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+.goal-months .now .m {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.goal-timeline .axis,
+.goal-timeline .track {
+  margin-left: 150px;
+}
+.goal-timeline .axis {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  font-size: 10.5px;
+  color: var(--ink-3);
+  margin-bottom: var(--s2);
+}
+.goal-timeline .lane {
+  display: flex;
+  align-items: center;
+  height: 26px;
+}
+.goal-timeline .lane .t {
+  width: 150px;
+  flex: none;
+  padding-right: var(--s3);
+  font-size: 12.5px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.goal-timeline .lane .track {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  margin-left: 0;
+  /* one faint rule per month */
+  background: repeating-linear-gradient(
+    to right,
+    var(--line) 0 1px,
+    transparent 1px calc(100% / 12)
+  );
+}
+.goal-timeline .lane .track i {
+  position: absolute;
+  top: 7px;
+  height: 12px;
+  min-width: 6px;
+  border-radius: 6px;
+  background: var(--accent);
+}
+.goal-timeline .lane .track i.open {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--accent) 0 5px,
+    transparent 5px 9px
+  );
+  box-shadow: inset 0 0 0 1px var(--accent);
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.goal-timeline .lane .track i.from-before {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+.goal-timeline .lane .track em {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--ink-3);
+}
+@media (max-width: 600px) {
+  .goal-timeline .axis {
+    margin-left: 96px;
+  }
+  .goal-timeline .lane .t {
+    width: 96px;
+  }
+}
+
+.goal-row {
+  justify-content: flex-start;
+}
+.goal-rank {
+  width: 2ch;
+  text-align: right;
+  font-size: 12px;
+  color: var(--ink-3);
+  flex: none;
+}
+.goal-thumb {
+  width: 30px;
+  aspect-ratio: 2 / 3;
+  flex: none;
+  border-radius: 2px 4px 4px 2px;
+  overflow: hidden;
+  background: linear-gradient(160deg, var(--c1), var(--c2));
+  box-shadow: var(--shadow-1);
+}
+.goal-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
