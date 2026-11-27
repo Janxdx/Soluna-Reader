@@ -11,7 +11,16 @@ import { useEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { db, type EditionRecord } from '../db';
 import { editionKey } from '../engine/edition';
-import { editionCoverBlob, ensureEdition, fillShelf, lookupTrouble, paused, storeRecord, type LookupTrouble } from '../meta/editions';
+import {
+  editionCoverBlob,
+  ensureEdition,
+  fillShelf,
+  lookupTrouble,
+  paused,
+  refetchEdition,
+  storeRecord,
+  type LookupTrouble,
+} from '../meta/editions';
 
 /** A book as any of the three shelves can describe it. */
 export interface EditionSubject {
@@ -39,6 +48,8 @@ interface EditionState {
   load(): Promise<void>;
   get(subject: EditionSubject): EditionRecord | undefined;
   ensure(subject: EditionSubject): Promise<void>;
+  /** like `ensure`, but asks the server even when a row is already here */
+  refresh(subject: EditionSubject): Promise<void>;
   fill(subjects: EditionSubject[]): Promise<void>;
   /** Throw the local cache away and fetch it all again. */
   refill(subjects: EditionSubject[]): Promise<void>;
@@ -85,6 +96,12 @@ export const useEditions = create<EditionState>((set, get) => ({
     const row = await ensureEdition(subject.title, subject.author, subject.lang ?? defaultLang());
     if (row) set((s) => ({ byKey: { ...s.byKey, [key]: row }, trouble: null }));
     else set({ trouble: lookupTrouble() });
+  },
+
+  async refresh(subject) {
+    const key = editionKey(subject.title, subject.author);
+    const row = await refetchEdition(subject.title, subject.author, subject.lang ?? defaultLang());
+    if (row) set((s) => ({ byKey: { ...s.byKey, [key]: row }, trouble: null }));
   },
 
   /* One at a time and a second apart — see `fillShelf`. The store is

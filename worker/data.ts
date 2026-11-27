@@ -478,6 +478,9 @@ function paperBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
   ).bind(uid, str(b.id), optInt(b.paper_pages), optInt(b.paper_page), uid, str(b.id), num(b.updated_at));
 }
 
+/* A null never clears a stored ISBN: a device that has not learned the
+   card's ISBN yet still pushes the card when it edits it, and that silence
+   is not a request to forget. Nothing in the app removes an ISBN. */
 function isbnBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
   const isbn = typeof b.isbn === 'string' && /^\d{13}$/.test(b.isbn) ? b.isbn : null;
   return env.DB.prepare(
@@ -485,7 +488,7 @@ function isbnBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
        select ?, ?, ?
         where exists (select 1 from reader_books
                        where user_id = ? and id = ? and updated_at = ?)
-     on conflict(user_id, id) do update set isbn = excluded.isbn`
+     on conflict(user_id, id) do update set isbn = coalesce(excluded.isbn, reader_book_isbn.isbn)`
   ).bind(uid, str(b.id), isbn, uid, str(b.id), num(b.updated_at));
 }
 

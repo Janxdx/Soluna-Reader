@@ -232,6 +232,26 @@ export async function ensureEdition(
   return run;
 }
 
+/**
+ * Ask the server again even though this device has a row — for a card whose
+ * local row predates the ISBN lookup another device made. The server's row
+ * for the same title and author may now name an ISBN cover, and a cache hit
+ * there costs no catalogue anything.
+ */
+export async function refetchEdition(
+  title: string,
+  author: string,
+  lang = 'en'
+): Promise<EditionRecord | null> {
+  if (!title.trim() || paused()) return null;
+  const key = editionKey(title, author);
+  const started = inFlight.get(key);
+  if (started) return started;
+  const run = load(key, title, author, lang).finally(() => inFlight.delete(key));
+  inFlight.set(key, run);
+  return run;
+}
+
 async function load(
   key: string,
   title: string,

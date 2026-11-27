@@ -54,6 +54,7 @@ import type { BookRecord, DeviceBookRecord, DeviceSessionRecord, EditionRecord }
 import { useEditionCovers, useEditions } from '../store/editions';
 import { editionKey } from '../engine/edition';
 import { lookupIsbn } from '../meta/editions';
+import { useSettings } from '../store/settings';
 
 /* ── small pieces ─────────────────────────────────────────────────── */
 
@@ -213,6 +214,9 @@ export function Device() {
   const covers = useLibrary((s) => s.covers);
   const editionsByKey = useEditions((s) => s.byKey);
   const adoptEdition = useEditions((s) => s.adopt);
+  const refreshEdition = useEditions((s) => s.refresh);
+  const editionsLoaded = useEditions((s) => s.loaded);
+  const lookupOnline = useSettings((s) => s.lookupCoversOnline);
   const editionCovers = useEditionCovers(editionsByKey);
   const editionCoverOf = (b: DeviceBookRecord) => editionCovers[editionKey(b.title, b.author)];
 
@@ -240,10 +244,16 @@ export function Device() {
 
      And the other way round: a card added before the ISBN travelled with
      it has none, but the device that added it still holds the row that
-     names it. Copy it onto the card so the next sync carries it. */
+     names it. Copy it onto the card so the next sync carries it.
+
+     And when neither device has done that yet, the server still knows: the
+     ISBN lookup also wrote its answer under the book's title and author.
+     So a card with no ISBN and no cover asks for that row once — a cache
+     hit on our own Worker — and the branch above then copies the ISBN
+     onto the card from what came back. */
   const askedIsbn = useRef(new Set<string>());
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || !editionsLoaded) return;
     void (async () => {
       for (const b of books) {
         if (b.bookId) continue;
@@ -252,6 +262,9 @@ export function Device() {
         if (!b.isbn) {
           if (row?.data.isbn && row.data.coverPath?.startsWith('isbn-')) {
             await updateBook(b.id, { isbn: row.data.isbn });
+          } else if (!row?.cover && lookupOnline && !askedIsbn.current.has(b.id)) {
+            askedIsbn.current.add(b.id);
+            await refreshEdition({ title: b.title, author: b.author });
           }
           continue;
         }
@@ -261,7 +274,7 @@ export function Device() {
         if ('record' in result) await adoptEdition(result.record, b.title, b.author);
       }
     })();
-  }, [loaded, books, editionsByKey, updateBook, adoptEdition]);
+  }, [loaded, editionsLoaded, lookupOnline, books, editionsByKey, updateBook, adoptEdition, refreshEdition]);
 
   /* one repaint a second while a session runs, and none at all otherwise */
   useEffect(() => {
