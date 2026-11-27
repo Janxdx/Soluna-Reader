@@ -84,6 +84,51 @@ export function normalizeAuthor(author: string): string {
 export const editionKey = (title: string, author: string): string =>
   `${normalizeTitle(title)}|${normalizeAuthor(author)}`;
 
+/* ── ISBN ──────────────────────────────────────────────────────────
+ *
+ * The one identifier that names a *printing* rather than a work, which is
+ * exactly why it is worth asking for on a book logged by hand: a title and
+ * an author make the catalogues guess between every edition ever sold,
+ * while an ISBN tells them which one is on the table. Validated here, on
+ * both ends, because a typo in thirteen digits is the common case — the
+ * check digit catches every single-digit error and every swap of two
+ * neighbours, and catching it before a request is cheaper than explaining
+ * an empty answer after one.
+ */
+
+/**
+ * An ISBN as thirteen digits, or null when it is not one.
+ *
+ * Accepts hyphens, spaces, an "ISBN" prefix and the old ten-digit form
+ * (converted, so one book has one key). Rejects anything whose check digit
+ * does not add up.
+ */
+export function normalizeIsbn(raw: string): string | null {
+  const s = raw.toUpperCase().replace(/^\s*ISBN(-1[03])?:?/, '').replace(/[\s‐-―-]/g, '');
+
+  if (/^\d{9}[\dX]$/.test(s)) {
+    let sum = 0;
+    for (let i = 0; i < 10; i++) sum += (s[i] === 'X' ? 10 : Number(s[i])) * (10 - i);
+    if (sum % 11 !== 0) return null;
+    /* Every ISBN-10 is an ISBN-13 under the 978 prefix with a new check
+       digit — the old one is dropped, not carried. */
+    const body = `978${s.slice(0, 9)}`;
+    return body + isbn13Check(body);
+  }
+
+  if (/^97[89]\d{10}$/.test(s)) {
+    return isbn13Check(s.slice(0, 12)) === s[12] ? s : null;
+  }
+
+  return null;
+}
+
+function isbn13Check(twelve: string): string {
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += Number(twelve[i]) * (i % 2 ? 3 : 1);
+  return String((10 - (sum % 10)) % 10);
+}
+
 /* FNV-1a, folded twice for sixty-four bits — the same construction as the
    rate limiter's key hash and for the same reason: it must not collide, and
    it must not be async, because this is called while rendering a shelf. */

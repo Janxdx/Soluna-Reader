@@ -7,7 +7,7 @@
 
 import {
   DEFAULT_HEIGHT_MM, MATCH_FLOOR, editionKey, editionSlug, liveryFor,
-  normalizeAuthor, normalizeTitle, pickCandidate, realMetrics, scoreCandidate,
+  normalizeAuthor, normalizeIsbn, normalizeTitle, pickCandidate, realMetrics, scoreCandidate,
   spineDirection, thicknessMm,
 } from '../src/engine/edition.ts';
 import { groundFrom, inkOn, luma, shade, spineLook } from '../src/engine/spine.ts';
@@ -276,6 +276,20 @@ const colourOnly = spineLook({
 });
 ok('a cover with no page count is still drawn for real', colourOnly.real);
 ok('and uses the cover colour', colourOnly.background.includes('#8a3324'));
+
+/* ── ISBN ───────────────────────────────────────────────────────────
+   Typed by hand or read off the back by the keyboard's Scan Text, so the
+   input is messy and a wrong digit is the common case. One book must come
+   out as one key whichever of its two numbers was typed. */
+
+eq('a plain ISBN-13 passes', normalizeIsbn('9783596905317'), '9783596905317');
+eq('hyphens, spaces and the prefix go', normalizeIsbn('ISBN 978-3-596-90531-7'), '9783596905317');
+eq('ISBN-10 → 13 for a known pair', normalizeIsbn('0-306-40615-2'), '9780306406157');
+eq('an X check digit is read as ten', normalizeIsbn('080442957X'), '9780804429573');
+eq('a wrong check digit is refused', normalizeIsbn('9783596905318'), null);
+eq('two swapped neighbours are refused', normalizeIsbn('0-306-40651-2'), null);
+eq('twelve digits are not an ISBN', normalizeIsbn('978359690531'), null);
+eq('a 979 prefix is fine', normalizeIsbn('979-10-90636-07-1'), '9791090636071');
 
 console.log(fails ? `\n${fails} failing` : '\nall passing');
 if (fails) process.exit(1);
