@@ -791,6 +791,33 @@ it unasked.
 **Schema change:** `npm run db:local` for local dev; `npm run deploy` applies
 remote. Until it has, `/api/pull` fails on the missing join table.
 
+## Goals (2026-11-27)
+
+A sixth tab, **Goals**: a books-per-year target, how the year is going, a
+month-by-month count, a "from when to when" timeline (one bar per book,
+first session to finish; striped while still open) and the lists of what
+is being read and what was finished. `src/engine/goals.ts` does all of it
+and `tests/goals.test.mts` pins it.
+
+- **One log from two shelves.** `readingLog` folds a reader card linked to a
+  library book into that book (earlier finish date, further position wins),
+  and keeps an unlinked card as `device:<id>` — the same id its mirrored
+  sessions already carry in `db.sessions`, which is why one pass over the
+  library's sessions gives every book its start date. A card with no
+  session starts when it was added. An EPUB imported and never opened is
+  not on the log.
+- **The goal is a setting**, `readingGoals: { "2026": 24 }`, so it syncs with
+  the settings blob. A map rather than a number so a past year keeps its own
+  target.
+- **"Finished" / "Undo" write to both shelves** for a linked book — the log
+  takes the earlier finish date from either, so clearing one alone would
+  change nothing. `useLibrary.setFinished` is new for this. It is the only
+  way a time-only card (no scan, no pages) can ever count as read.
+- For a past year, "Reading now" becomes "Carried into the next year":
+  anything begun in it and not finished by 31 Dec.
+
+No schema change, so `npm run db:local` is not needed.
+
 ## Stale branches
 
 `feat/page-scan`, `fix/missing-ratings-table`, `feat/device-sync`,
