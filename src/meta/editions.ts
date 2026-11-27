@@ -17,7 +17,8 @@
  */
 
 import { db, trimEditionCache, type EditionRecord } from '../db';
-import { editionKey, editionSlug, type EditionData } from '../engine/edition';
+import { editionKey, editionSlug, normalizeIsbn, type EditionData } from '../engine/edition';
+import { extractEdgeStrip, extractPalette } from './palette';
 
 /**
  * Which generation of this code wrote a cached row.
@@ -249,15 +250,7 @@ async function load(
      standard source of palette and edgeTexture now; see
      `meta/ownCover.ts`. What this still fetches is the catalogue facts
      alone: publisher, page count, year, ISBN. */
-  const now = Date.now();
-  const record: EditionRecord = {
-    key,
-    v: EXTRACT_VERSION,
-    data,
-    fetchedAt: now,
-    usedAt: now,
-    size: 600,
-  };
+  const record = await recordFor(key, data);
 
   try {
     await db.editions.put(record);
@@ -269,6 +262,92 @@ async function load(
   }
 
   return record;
+}
+
+/* A row as Dexie keeps it, with its cover if it has one.
+
+   Only an ISBN lookup carries a cover now — see `lookupIsbn` in
+   worker/editions.ts for why that one exception exists. Its slug starts
+   `isbn-`, and that prefix is checked rather than any `coverPath`, because
+   rows in D1 from before EXTRACT_VERSION 4 still carry title-search covers
+   that were retired on purpose, and the EPUB's own cover beats them. A
+   second device or a refill gets the cover back from R2 this way, without
+   asking any catalogue again. */
+async function recordFor(key: string, data: EditionData): Promise<EditionRecord> {
+  const now = Date.now();
+  const record: EditionRecord = { key, v: EXTRACT_VERSION, data, fetchedAt: now, usedAt: now, size: 600 };
+  if (!data.coverPath?.startsWith('isbn-')) return record;
+
+  try {
+    const res = await fetch(`/api/editions/cover/${data.coverPath}`, { credentials: 'same-origin' });
+    const type = res.headers.get('content-type') ?? '';
+    if (!res.ok || !type.startsWith('image/')) return record;
+    const bytes = await res.arrayBuffer();
+    const blob = new Blob([bytes], { type });
+    /* The cover's own colours, the same extraction an EPUB cover gets in
+       meta/ownCover.ts — a book with no EPUB has nothing else to draw its
+       spine in. */
+    const swatches = await extractPalette(blob).catch(() => []);
+    const edge = await extractEdgeStrip(blob).catch(() => null);
+    record.cover = bytes;
+    record.coverType = type;
+    record.data = {
+      ...data,
+      ...(swatches.length ? { palette: swatches.map((s) => s.hex) } : {}),
+      ...(edge ? { edgeTexture: edge } : {}),
+    };
+    record.size = 600 + bytes.byteLength + (edge?.length ?? 0);
+  } catch {
+    /* No cover is a book drawn without one — the facts still stand. */
+  }
+  return record;
+}
+
+/* ── by ISBN ───────────────────────────────────────────────────────── */
+
+export type IsbnResult = { record: EditionRecord } | { error: string };
+
+/**
+ * One printing, by its ISBN — for the add sheet, where a reader is waiting
+ * on the answer and a miss is something to show them, not to fail soft
+ * past. Stored under the title/author key the shelf reads, so the book
+ * draws with this edition's cover and facts from the moment it is added.
+ */
+export async function lookupIsbn(raw: string): Promise<IsbnResult> {
+  const isbn = normalizeIsbn(raw);
+  if (!isbn) return { error: 'That is not a valid ISBN — check the digits.' };
+
+  let res: Response;
+  try {
+    res = await fetch('/api/isbn', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ isbn }),
+    });
+  } catch {
+    return { error: 'You are offline — the lookup needs the network.' };
+  }
+  if (res.status === 401) return { error: 'Sign in to look books up by ISBN.' };
+  if (res.status === 429) return { error: 'Too many lookups just now — try again in a minute.' };
+  const type = res.headers.get('content-type') ?? '';
+  if (!type.includes('json')) return { error: 'The lookup service is not reachable from here.' };
+  if (!res.ok) return { error: (await serverSaid(res)) ?? 'The lookup failed.' };
+
+  const data = (await res.json()) as EditionData;
+  const record = await recordFor(data.key, data);
+  await storeRecord(record);
+  return { record };
+}
+
+/** Keep a row, or a copy of one under another key. Never throws. */
+export async function storeRecord(record: EditionRecord): Promise<void> {
+  try {
+    await db.editions.put(record);
+    void trimEditionCache().catch(() => {});
+  } catch {
+    /* see `load` */
+  }
 }
 
 /** The stored cover as something an `<img>` can show. */

@@ -11,7 +11,7 @@ import { useEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { db, type EditionRecord } from '../db';
 import { editionKey } from '../engine/edition';
-import { editionCoverBlob, ensureEdition, fillShelf, lookupTrouble, paused, type LookupTrouble } from '../meta/editions';
+import { editionCoverBlob, ensureEdition, fillShelf, lookupTrouble, paused, storeRecord, type LookupTrouble } from '../meta/editions';
 
 /** A book as any of the three shelves can describe it. */
 export interface EditionSubject {
@@ -42,6 +42,10 @@ interface EditionState {
   fill(subjects: EditionSubject[]): Promise<void>;
   /** Throw the local cache away and fetch it all again. */
   refill(subjects: EditionSubject[]): Promise<void>;
+  /** Take an edition found by ISBN for a book about to be added under
+      `title` and `author` — which the reader may have corrected after the
+      lookup, so the row is copied under the key those spell if it differs. */
+  adopt(record: EditionRecord, title: string, author: string): Promise<void>;
 }
 
 /* The language to ask the catalogues for an edition in, when the book does
@@ -110,6 +114,13 @@ export const useEditions = create<EditionState>((set, get) => ({
      to any catalogue. `EXTRACT_VERSION` handles the case where *we* know a
      row is out of date; this is for when the reader does — a wrong cover,
      or a fix that shipped and did not seem to arrive. */
+  async adopt(record, title, author) {
+    const key = editionKey(title, author);
+    const row = key === record.key ? record : { ...record, key, data: { ...record.data, key } };
+    if (row !== record) await storeRecord(row);
+    set((s) => ({ byKey: { ...s.byKey, [record.key]: record, [key]: row } }));
+  },
+
   async refill(subjects) {
     if (get().filling) return;
     await db.editions.clear();

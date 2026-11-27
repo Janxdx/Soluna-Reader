@@ -40,7 +40,10 @@ import {
 import { ScanPanel } from './ScanSheet';
 import { formatCount, formatDuration, formatEta, relativeDate, wpm } from '../engine/stats';
 import { remaining, wordsBetween, type Locus } from '../engine/device';
-import type { BookRecord, DeviceBookRecord, DeviceSessionRecord } from '../db';
+import type { BookRecord, DeviceBookRecord, DeviceSessionRecord, EditionRecord } from '../db';
+import { useEditionCovers, useEditions } from '../store/editions';
+import { editionKey } from '../engine/edition';
+import { lookupIsbn } from '../meta/editions';
 
 /* ── small pieces ─────────────────────────────────────────────────── */
 
@@ -94,7 +97,10 @@ function Field({
   );
 }
 
-function DeviceCover({ book }: { book: DeviceBookRecord }) {
+function DeviceCover({ book, url }: { book: DeviceBookRecord; url?: string }) {
+  /* A cover found by ISBN when the book was added — the only picture a
+     book read entirely outside the app can have. */
+  if (url) return <img src={url} alt="" loading="lazy" />;
   return (
     <div
       className="cover-fallback"
@@ -109,6 +115,20 @@ function DeviceCover({ book }: { book: DeviceBookRecord }) {
       <div className="a">{book.author || 'Unknown'}</div>
     </div>
   );
+}
+
+/** Publisher, year, length, language and ISBN — what a catalogue says
+    about one printing, as one quiet line. Empty when it says nothing. */
+function printingLine(d: EditionRecord['data']): string {
+  return [
+    d.publisher,
+    d.year,
+    d.pageCount ? `${d.pageCount} pages` : '',
+    d.language ? d.language.toUpperCase() : '',
+    d.isbn ? `ISBN ${d.isbn}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 /** The line under a card, and the reason it is three different lines: an
@@ -153,6 +173,10 @@ export function Device() {
   const library = useLibrary((s) => s.books);
   const progress = useLibrary((s) => s.progress);
   const covers = useLibrary((s) => s.covers);
+  const editionsByKey = useEditions((s) => s.byKey);
+  const adoptEdition = useEditions((s) => s.adopt);
+  const editionCovers = useEditionCovers(editionsByKey);
+  const editionCoverOf = (b: DeviceBookRecord) => editionCovers[editionKey(b.title, b.author)];
 
   const [adding, setAdding] = useState(false);
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -330,7 +354,7 @@ export function Device() {
                       {linked ? (
                         <BookCover book={linked} url={covers[linked.id]} />
                       ) : (
-                        <DeviceCover book={b} />
+                        <DeviceCover book={b} url={editionCoverOf(b)} />
                       )}
                       {linked && (
                         <span className="cloud-badge" title={`Linked to ${linked.meta.title}`}>
@@ -383,7 +407,8 @@ export function Device() {
       <AddSheet
         open={adding}
         onClose={() => setAdding(false)}
-        onAdd={async (input) => {
+        onAdd={async ({ edition, ...input }) => {
+          if (edition) await adoptEdition(edition, input.title, input.author);
           await addBook(input);
           setAdding(false);
         }}
@@ -410,7 +435,7 @@ export function Device() {
             libraryPercent={detail.bookId ? progress[detail.bookId]?.percent ?? 0 : null}
             libraryTitle={library.find((b) => b.id === detail.bookId)?.meta.title ?? null}
             linkedBook={linkedOf(detail)}
-            coverUrl={detail.bookId ? covers[detail.bookId] : undefined}
+            coverUrl={detail.bookId ? covers[detail.bookId] : editionCoverOf(detail)}
             candidates={library.map((b) => ({
               id: b.id,
               label: `${b.meta.title}${b.meta.author ? ` — ${b.meta.author}` : ''}`,
@@ -451,6 +476,8 @@ function AddSheet({
     device?: string;
     bookId?: string;
     linkPinned?: boolean;
+    /** the printing found by ISBN, when one was */
+    edition?: EditionRecord;
   }) => Promise<void>;
 }) {
   const library = useLibrary((s) => s.books);
@@ -459,6 +486,18 @@ function AddSheet({
   const [title, setTitle] = useState('');
   const [author, setAuthor] = useState('');
   const [device, setDevice] = useState('');
+  const [isbn, setIsbn] = useState('');
+  const [looking, setLooking] = useState(false);
+  const [found, setFound] = useState<EditionRecord | null>(null);
+  const [isbnError, setIsbnError] = useState('');
+  const foundRows = useMemo(() => (found ? { [found.key]: found } : {}), [found]);
+  const foundCover = useEditionCovers(foundRows);
+
+  const clearIsbn = () => {
+    setIsbn('');
+    setFound(null);
+    setIsbnError('');
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -466,7 +505,27 @@ function AddSheet({
     setLibraryId('');
     setTitle('');
     setAuthor('');
+    clearIsbn();
   }, [open, library.length]);
+
+  /* The ISBN fills the boxes rather than replacing them: a catalogue's
+     title is sometimes "Der Process" or carries a series in the subtitle,
+     and the reader may know better. What they type wins; the printing's
+     facts and cover come along under whatever they settle on. */
+  const runLookup = async () => {
+    setLooking(true);
+    setIsbnError('');
+    setFound(null);
+    const result = await lookupIsbn(isbn);
+    setLooking(false);
+    if ('error' in result) {
+      setIsbnError(result.error);
+      return;
+    }
+    setFound(result.record);
+    setTitle(result.record.data.title ?? '');
+    setAuthor(result.record.data.author ?? '');
+  };
 
   // picking a library book fixes the title/author and pins the link;
   // switching back to custom clears both so nothing is linked silently
@@ -508,6 +567,7 @@ function AddSheet({
                 setLibraryId('');
                 setTitle('');
                 setAuthor('');
+                clearIsbn();
               }}
             >
               Not in my library
@@ -539,10 +599,59 @@ function AddSheet({
         <div className="auth-form" style={{ marginTop: 18 }}>
           {mode === 'custom' && (
             <>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <Field
+                    label="ISBN (optional)"
+                    value={isbn}
+                    autoFocus
+                    inputMode="numeric"
+                    autoComplete="off"
+                    onChange={(e) => {
+                      setIsbn(e.currentTarget.value);
+                      setIsbnError('');
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && isbn.trim() && !looking) void runLookup();
+                    }}
+                    placeholder="978-3-596-90531-7"
+                  />
+                </div>
+                <button
+                  className="btn"
+                  disabled={!isbn.trim() || looking}
+                  onClick={() => void runLookup()}
+                  style={{ marginBottom: 2 }}
+                >
+                  {looking ? 'Looking…' : 'Look up'}
+                </button>
+              </div>
+              {isbnError ? (
+                <p className="acct-status error" style={{ marginTop: -4 }}>
+                  {isbnError}
+                </p>
+              ) : found ? (
+                <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                  {foundCover[found.key] && (
+                    <img
+                      src={foundCover[found.key]}
+                      alt=""
+                      style={{ width: 44, aspectRatio: '2/3', objectFit: 'cover', borderRadius: 3, boxShadow: 'var(--shadow-1)' }}
+                    />
+                  )}
+                  <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
+                    {printingLine(found.data) || 'Found — no further details listed.'}
+                  </p>
+                </div>
+              ) : (
+                <p className="muted" style={{ fontSize: 12, marginTop: -4 }}>
+                  Fills in title, author, publisher, year, page count and the cover.
+                  On an iPad, the keyboard's Scan Text reads it straight off the back.
+                </p>
+              )}
               <Field
                 label="Title"
                 value={title}
-                autoFocus
                 onChange={(e) => setTitle(e.currentTarget.value)}
                 placeholder="The Dispossessed"
               />
@@ -581,6 +690,7 @@ function AddSheet({
               ...(mode === 'library' && libraryId
                 ? { bookId: libraryId, linkPinned: true }
                 : {}),
+              ...(mode === 'custom' && found ? { edition: found } : {}),
             })
           }
         >
@@ -757,6 +867,8 @@ function BookDetail({
   const [confirmRemove, setConfirmRemove] = useState(false);
 
   const canScan = scannable(linkedBook);
+  const edition = useEditions((s) => s.byKey[editionKey(book.title, book.author)]);
+  const printing = edition ? printingLine(edition.data) : '';
   const percent = book.locus?.percent ?? 0;
   const ms = sessions.reduce((a, s) => a + s.ms, 0);
   const words = sessions.reduce((a, s) => a + s.words, 0);
@@ -799,7 +911,7 @@ function BookDetail({
             boxShadow: 'var(--shadow-2)',
           }}
         >
-          {linkedBook ? <BookCover book={linkedBook} url={coverUrl} /> : <DeviceCover book={book} />}
+          {linkedBook ? <BookCover book={linkedBook} url={coverUrl} /> : <DeviceCover book={book} url={coverUrl} />}
         </div>
         <div style={{ minWidth: 0, flex: 1 }}>
           <h2 className="display" style={{ fontSize: 23 }}>
@@ -809,6 +921,11 @@ function BookDetail({
             {book.author || 'Unknown author'}
             {book.device ? ` · ${book.device}` : ''}
           </p>
+          {printing && (
+            <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+              {printing}
+            </p>
+          )}
           <div className="progress-rail" style={{ marginTop: 12 }}>
             <i style={{ width: `${percent * 100}%` }} />
           </div>
