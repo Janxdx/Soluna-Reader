@@ -33,6 +33,9 @@ interface LibraryState {
   remove(bookId: string): Promise<void>;
   saveProgress(p: ProgressRecord): Promise<void>;
   recordSession(s: Session): Promise<void>;
+  /** mark a book finished at a moment, or not finished (null) — the goals
+      page's way to count a book the reader closed before the last page */
+  setFinished(bookId: string, at: number | null): Promise<void>;
 }
 
 const uid = (): string =>
@@ -119,6 +122,17 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     delete covers[bookId];
     set({ covers });
     await get().load();
+    changed();
+  },
+
+  async setFinished(bookId, at) {
+    const now = Date.now();
+    await db.books.update(bookId, { finishedAt: at ?? undefined, updatedAt: now });
+    set((s) => ({
+      books: s.books.map((b) =>
+        b.id === bookId ? { ...b, finishedAt: at ?? undefined, updatedAt: now } : b
+      ),
+    }));
     changed();
   },
 
