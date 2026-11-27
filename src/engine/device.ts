@@ -187,6 +187,84 @@ export function remaining(
   };
 }
 
+/* ── paper, counted in its own pages ──────────────────────────────────
+ *
+ * The page arithmetic above was abandoned as a *bridge*: three hand-typed
+ * numbers turned into a place in the app's text, and wrong in ways nobody
+ * could check. A paperback you are reading as a paperback needs no bridge.
+ * "Page 120 of 320" is exactly true of the object in your hands, whatever
+ * the index and the front matter add to it — the error only appeared when
+ * that fraction was laid over somebody else's word count.
+ *
+ * So a card with no library book may count pages again, and they stay on
+ * the card: they never set a locus, never move the library, never count as
+ * words. Joining the two shelves up honestly is a separate, unsolved
+ * problem, and these helpers deliberately do not attempt it.
+ */
+
+export interface PaperBook {
+  paperPages?: number;
+  paperPage?: number;
+}
+
+/** A page count worth believing: a whole number of pages, at least one. */
+export const validPages = (n: unknown): n is number =>
+  typeof n === 'number' && Number.isFinite(n) && n >= 1 && Math.floor(n) === n;
+
+/** Whether this card is counted in pages. */
+export const countsPages = (b: PaperBook & { bookId?: string }): boolean =>
+  !b.bookId && validPages(b.paperPages);
+
+/** A typed page clamped into the book: 0 (not started) to the last page. */
+export const clampPage = (page: number, pages: number): number =>
+  Math.max(0, Math.min(pages, Math.round(Number.isFinite(page) ? page : 0)));
+
+/** Fraction through the book, 0–1. */
+export const paperPercent = (b: PaperBook): number =>
+  validPages(b.paperPages) ? clamp01((b.paperPage ?? 0) / b.paperPages) : 0;
+
+export interface PagedSession {
+  ms: number;
+  start: number;
+  paperFrom?: number;
+  paperTo?: number;
+}
+
+/** Pages covered by one session, never negative — turning back to re-read
+    is time spent, not reading undone. */
+export const pagesIn = (s: PagedSession): number =>
+  s.paperFrom != null && s.paperTo != null ? Math.max(0, s.paperTo - s.paperFrom) : 0;
+
+/**
+ * Pages left and how long they will take, on this book's own pace.
+ *
+ * Pace is pages per hour from this book's sessions only — a page of one
+ * paperback is not a page of another, so nothing is borrowed from the rest
+ * of the shelf. Recency-weighted exactly like `wordsPerHour`, by passing
+ * pages through it as if they were words: the arithmetic does not care.
+ */
+export interface PaperRemaining {
+  pages: number;
+  ms: number | null;
+  finishAt: number | null;
+  pagesPerHour: number;
+}
+
+export function paperRemaining(b: PaperBook, sessions: PagedSession[]): PaperRemaining {
+  const pages = validPages(b.paperPages) ? b.paperPages : 0;
+  const projected = remaining(
+    pages || undefined,
+    paperPercent(b),
+    sessions.map((s) => ({ ms: s.ms, start: s.start, words: pagesIn(s) }))
+  );
+  return {
+    pages: Math.max(0, pages - (b.paperPage ?? 0)),
+    ms: projected.ms,
+    finishAt: projected.finishAt,
+    pagesPerHour: projected.wordsPerHour,
+  };
+}
+
 /* ── matching a reader book to a library book ─────────────────────── */
 
 /** Strip everything that varies between an EPUB's metadata and what you'd

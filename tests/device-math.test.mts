@@ -1,5 +1,6 @@
 import {
   percentToLocus, locusToPercent, wordsBetween, wordsPerHour, remaining, findMatch,
+  countsPages, clampPage, paperPercent, pagesIn, paperRemaining, validPages,
   type Locus,
 } from '../src/engine/device.ts';
 
@@ -138,6 +139,29 @@ eq('smith vs hammersmith',
   findMatch({ title: 'Book One', author: 'Smith' }, [{ id: 'q', title: 'Book One', author: 'Jane Hammersmith' }]), null);
 eq('missing author on one side still links',
   findMatch({ title: 'The Dispossessed', author: '' }, lib), 'x');
+
+
+/* ── paper, in its own pages ───────────────────────────────────────
+   A paper card is counted in the pages of the copy in hand, and only
+   while it has no library book — a link means the scan model applies. */
+
+ok('a page count is a whole number of at least one',
+  validPages(320) && !validPages(0) && !validPages(12.5) && !validPages(NaN));
+ok('an unlinked card with pages counts pages', countsPages({ paperPages: 320 }));
+ok('a linked one never does', !countsPages({ paperPages: 320, bookId: 'x' }));
+ok('nor one without a count', !countsPages({}));
+eq('a page is clamped into the book', [clampPage(-3, 300), clampPage(450, 300), clampPage(12.4, 300)], [0, 300, 12]);
+near('fraction through', paperPercent({ paperPages: 400, paperPage: 100 }), 0.25);
+eq('turning back reads zero pages, not negative', pagesIn({ ms: 1, start: 0, paperFrom: 80, paperTo: 60 }), 0);
+
+const hour = 3_600_000;
+const paced = paperRemaining({ paperPages: 300, paperPage: 100 }, [
+  { ms: hour, start: Date.now() - 86_400_000, paperFrom: 60, paperTo: 100 },
+]);
+eq('pages left', paced.pages, 200);
+near('pace from this book alone', paced.pagesPerHour, 40, 1);
+near('and the time the rest takes', paced.ms ?? 0, 5 * hour, 0.2 * hour);
+eq('no sessions, no projection', paperRemaining({ paperPages: 300 }, []).ms, null);
 
 console.log(fails === 0 ? '\nALL PASS' : `\n${fails} FAILURES`);
 process.exit(fails ? 1 : 0);
