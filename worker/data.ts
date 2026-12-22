@@ -305,8 +305,13 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
            book_id = excluded.book_id, link_pinned = excluded.link_pinned,
            device = excluded.device, added_at = excluded.added_at,
            finished_at = excluded.finished_at, hue = excluded.hue,
-           locus_spine = excluded.locus_spine, locus_word = excluded.locus_word,
-           locus_percent = excluded.locus_percent, locus_at = excluded.locus_at,
+           locus_spine = case when ${POSITION_WINS} then excluded.locus_spine else reader_books.locus_spine end,
+           locus_word = case when ${POSITION_WINS} then excluded.locus_word else reader_books.locus_word end,
+           locus_percent = case when ${POSITION_WINS} then excluded.locus_percent else reader_books.locus_percent end,
+           locus_at = case
+             when excluded.locus_at is null then reader_books.locus_at
+             when reader_books.locus_at is null then excluded.locus_at
+             else max(excluded.locus_at, reader_books.locus_at) end,
            updated_at = excluded.updated_at, deleted = excluded.deleted,
            row_seq = excluded.row_seq
          where excluded.updated_at >= reader_books.updated_at`
@@ -330,10 +335,19 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
         seq
       )
     );
+    /* The position has its own clock. The upsert above refuses a row whose
+       `updated_at` is older than ours — right for a card's labels, wrong for
+       where you are: a device that relabels a stale copy of a card (or has
+       one touched automatically on boot) carries a fresh `updated_at` and a
+       position days out of date, and the reading done since, on a device
+       that was offline, would then be refused for arriving second. So a
+       later `locus_at` gets in even when the rest of its row does not. */
+    if (b.locus_at != null && !b.deleted) {
+      stmts.push(positionStmt(env, uid, b, seq));
+    }
     /* Only when the client sent the fields at all. A build from before
        paper pages omits them, and writing its silence as nulls would wipe
-       the page count another device had set. Guarded by the parent's
-       updated_at for the same reason the parent upsert is. */
+       the page count another device had set. */
     if ('paper_pages' in b && !b.deleted) {
       stmts.push(paperBookStmt(env, uid, b));
     }
@@ -459,23 +473,82 @@ export async function forgetBookFiles(env: Env, user: User, bookId: string): Pro
   ]);
 }
 
+/* ── the position, on its own clock ──────────────────────────────────
+
+   A scan's locus, or a paper card's page, is the one thing on a card that
+   says where you are, and `locus_at` is when it was said. The incoming
+   position wins when it is at least as recent as the stored one; an absent
+   locus (a paper card, or a device that has never seen one) never replaces
+   a present one — absent means "not known here", not "gone". */
+
+const POSITION_WINS =
+  `excluded.locus_percent is not null and ` +
+  `coalesce(excluded.locus_at, 0) >= coalesce(reader_books.locus_at, 0)`;
+
+function positionStmt(env: Env, uid: string, b: Row, seq: number): D1PreparedStatement {
+  const pct = b.locus_percent == null ? null : num(b.locus_percent);
+  return env.DB.prepare(
+    `update reader_books set
+       locus_spine = case when ? is null then locus_spine else ? end,
+       locus_word = case when ? is null then locus_word else ? end,
+       locus_percent = coalesce(?, locus_percent),
+       locus_at = ?, row_seq = ?
+     where user_id = ? and id = ? and deleted = 0 and ? > coalesce(locus_at, 0)`
+  ).bind(
+    pct, b.locus_spine == null ? 0 : num(b.locus_spine),
+    pct, b.locus_word == null ? 0 : num(b.locus_word),
+    pct,
+    num(b.locus_at), seq,
+    uid, str(b.id), num(b.locus_at)
+  );
+}
+
 /* ── paper pages, beside the reader shelf ────────────────────────────
 
-   Written only when the parent row was — the `exists` clause repeats the
-   parent upsert's own `updated_at` guard, so a stale push cannot rewrite
-   the page count any more than it can rewrite the title. */
+   Two fields, two clocks. The page count is a label and follows the parent
+   row's `updated_at`; the page is the position and follows `locus_at`, set
+   by the statements above. A build from before `locus_at` covered pages
+   sends none, and then the row's own guard stands in for it — but only
+   while no stamped page has been stored, or an old build's relabelling
+   would wind back a page a newer one placed.
+
+   A null never clears anything. It is what a device sends for a field it
+   does not hold — a copy pulled by a build that predates the field is the
+   usual way to end up like that — and on 2026-12-21 exactly that silence
+   was written over a page count and a page set on another device. Removing
+   a page count is said with 0. */
 
 const optInt = (v: unknown): number | null =>
   v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v));
 
 function paperBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
+  const id = str(b.id);
+  const at = b.locus_at == null ? null : num(b.locus_at);
+  const updatedAt = num(b.updated_at);
+  const parent = 'select 1 from reader_books r where r.user_id = ? and r.id = ?';
   return env.DB.prepare(
     `insert into reader_book_paper (user_id, id, pages, page)
        select ?, ?, ?, ?
-        where exists (select 1 from reader_books
-                       where user_id = ? and id = ? and updated_at = ?)
-     on conflict(user_id, id) do update set pages = excluded.pages, page = excluded.page`
-  ).bind(uid, str(b.id), optInt(b.paper_pages), optInt(b.paper_page), uid, str(b.id), num(b.updated_at));
+        where exists (${parent})
+     on conflict(user_id, id) do update set
+       pages = case when exists (${parent} and r.updated_at = ?)
+                    then coalesce(excluded.pages, reader_book_paper.pages)
+                    else reader_book_paper.pages end,
+       page = case
+                when ? is not null then
+                  case when exists (${parent} and r.locus_at = ?)
+                       then coalesce(excluded.page, reader_book_paper.page)
+                       else reader_book_paper.page end
+                when exists (${parent} and r.updated_at = ? and r.locus_at is null)
+                  then coalesce(excluded.page, reader_book_paper.page)
+                else reader_book_paper.page end`
+  ).bind(
+    uid, id, optInt(b.paper_pages), optInt(b.paper_page),
+    uid, id,
+    uid, id, updatedAt,
+    at, uid, id, at,
+    uid, id, updatedAt
+  );
 }
 
 /* A null never clears a stored ISBN: a device that has not learned the
