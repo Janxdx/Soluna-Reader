@@ -6,11 +6,12 @@
 
 /** Anything thrown with this shape becomes its status; everything else 500s. */
 export class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    message: string
-  ) {
+  /* a plain field rather than a parameter property, so Node can strip the
+     types and run this file under `npm test` (tests/sync-server.test.mts) */
+  readonly status: number;
+  constructor(status: number, message: string) {
     super(message);
+    this.status = status;
   }
 }
 

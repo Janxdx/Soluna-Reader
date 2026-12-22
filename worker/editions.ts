@@ -56,6 +56,8 @@ import { HttpError } from './http';
 
 import {
   MATCH_FLOOR,
+  editionKey,
+  normalizeIsbn,
   scoreCandidate,
   type EditionData,
 } from '../src/engine/edition';
@@ -436,4 +438,189 @@ export async function editionCover(env: Env, slug: string): Promise<Response> {
      the slug is a hash of the title and author it was fetched for. */
   headers.set('cache-control', 'public, max-age=31536000, immutable');
   return new Response(object.body, { headers });
+}
+
+/* ── by ISBN ───────────────────────────────────────────────────────
+ *
+ * For a book logged by hand — read on paper or on another device, with no
+ * EPUB here to declare anything about itself. A title search makes the
+ * catalogues guess between every edition ever printed; an ISBN names the
+ * one on the table, so the answer is the publisher, page count, year and
+ * language of *that* printing rather than the best match for its title.
+ *
+ * And, unlike every other lookup in this file, a cover. The rule above —
+ * the cover is always the EPUB's own — exists because the EPUB's cover is
+ * already on the device and is the right one by definition. A book read
+ * outside the app has no EPUB, so without this it has no picture at all,
+ * and an ISBN is the one query where a catalogue's cover is not a guess.
+ * Stored in R2 under the shared `editions/` prefix and served same-origin
+ * by `editionCover`, because the client reads its pixels for the spine's
+ * colours and a cross-origin image would taint the canvas.
+ *
+ * Cached twice. Under `isbn:<13>`, always, so the same ISBN is never
+ * looked up again by anyone. And under the title/author key the shelf
+ * uses — but only when that key has no real answer yet. The cache is
+ * shared, and one reader's ISBN is one edition among several; it may fill
+ * a gap for everyone, it may not overwrite what a title search already
+ * settled for everyone.
+ */
+
+/** A cover is a thumbnail-to-medium JPEG; anything past this is not one. */
+const COVER_MAX_BYTES = 2_000_000;
+
+interface OlIsbnRecord {
+  title?: string;
+  subtitle?: string;
+  authors?: { name?: string }[];
+  publishers?: { name?: string }[];
+  publish_date?: string;
+  number_of_pages?: number;
+  cover?: { small?: string; medium?: string; large?: string };
+}
+
+interface IsbnFacts {
+  data: EditionData;
+  coverUrl?: string;
+}
+
+async function isbnFromOpenLibrary(isbn: string): Promise<IsbnFacts | null> {
+  const q = new URLSearchParams({ bibkeys: `ISBN:${isbn}`, format: 'json', jscmd: 'data' });
+  const res = await getJson<Record<string, OlIsbnRecord>>(`https://openlibrary.org/api/books?${q}`);
+  const r = res?.[`ISBN:${isbn}`];
+  if (!r?.title) return null;
+  return {
+    data: {
+      key: '',
+      title: r.title,
+      author: r.authors?.[0]?.name,
+      publisher: r.publishers?.[0]?.name,
+      year: yearOf(r.publish_date),
+      pageCount: r.number_of_pages,
+      isbn,
+      source: 'openlibrary',
+      score: 1,
+    },
+    coverUrl: r.cover?.large ?? r.cover?.medium,
+  };
+}
+
+async function isbnFromGoogle(env: Env, isbn: string): Promise<IsbnFacts | null> {
+  const q = new URLSearchParams({ q: `isbn:${isbn}`, maxResults: '1' });
+  if (env.GOOGLE_BOOKS_KEY) q.set('key', env.GOOGLE_BOOKS_KEY);
+  const res = await getJson<{ items?: GVolume[] }>(`https://www.googleapis.com/books/v1/volumes?${q}`);
+  const v = res?.items?.[0];
+  const info = v?.volumeInfo;
+  if (!info?.title) return null;
+
+  /* Google hands out `http://` thumbnails with a page-curl effect drawn on
+     them; both are switches in the URL. */
+  const thumb = info.imageLinks?.thumbnail ?? info.imageLinks?.smallThumbnail;
+  const coverUrl = thumb?.replace(/^http:/, 'https:').replace(/&edge=curl/, '');
+
+  return {
+    data: {
+      key: '',
+      title: info.title,
+      author: info.authors?.[0],
+      publisher: info.publisher,
+      series: info.subtitle,
+      language: info.language,
+      year: yearOf(info.publishedDate),
+      pageCount: info.pageCount || undefined,
+      heightMm: parseHeightMm(info.dimensions?.height),
+      isbn,
+      source: 'google',
+      sourceId: v?.id,
+      score: 1,
+    },
+    coverUrl,
+  };
+}
+
+const yearOf = (raw?: string): number | undefined => {
+  const m = /\b(1[5-9]\d\d|20\d\d)\b/.exec(raw ?? '');
+  return m ? Number(m[1]) : undefined;
+};
+
+/** Fetch a cover image into R2, or return false. Never throws. */
+async function storeCover(env: Env, url: string, slug: string): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      headers: { 'user-agent': UA },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      redirect: 'follow',
+    });
+    const type = res.headers.get('content-type') ?? '';
+    if (!res.ok || !type.startsWith('image/')) return false;
+    const bytes = await res.arrayBuffer();
+    /* Open Library answers an ISBN it has no cover for with a 1×1 GIF
+       rather than a 404 unless asked otherwise; anything that small is
+       not a cover. */
+    if (bytes.byteLength < 1000 || bytes.byteLength > COVER_MAX_BYTES) return false;
+    await env.BOOKS.put(`editions/${slug}.cover`, bytes, { httpMetadata: { contentType: type } });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Everything known about one printing, by its ISBN. 404 when neither
+ * catalogue has heard of it — unlike a title lookup, nothing is drawn from
+ * this answer automatically, so "not found" is something the reader is
+ * shown and can act on (check the digits, type the title instead).
+ */
+export async function lookupIsbn(env: Env, raw: string): Promise<EditionData> {
+  const isbn = normalizeIsbn(raw);
+  if (!isbn) throw new HttpError(400, 'That is not a valid ISBN — check the digits.');
+
+  const isbnKey = `isbn:${isbn}`;
+  const cached = await readCache(env, isbnKey);
+  if (cached?.source) return cached;
+
+  const [ol, google] = await Promise.all([isbnFromOpenLibrary(isbn), isbnFromGoogle(env, isbn)]);
+  if (!ol && !google) throw new HttpError(404, 'Neither Open Library nor Google Books knows this ISBN.');
+
+  /* Google first for the facts: it is far better on German editions and is
+     the only one that states a language. Open Library fills the gaps, and
+     its cover first — it is the larger image and carries no watermark. */
+  const a = google?.data ?? ol!.data;
+  const b = google && ol ? ol.data : undefined;
+  const data: EditionData = {
+    ...a,
+    title: a.title ?? b?.title,
+    author: a.author ?? b?.author,
+    publisher: a.publisher ?? b?.publisher,
+    year: a.year ?? b?.year,
+    pageCount: a.pageCount ?? b?.pageCount,
+    key: editionKey(a.title ?? '', a.author ?? b?.author ?? ''),
+  };
+
+  /* Only Google states a language, and the spine's reading direction and
+     the scan's OCR model both depend on it. When Google had nothing, Open
+     Library's edition record has it as a MARC code — one more request,
+     made only in that case. */
+  if (!data.language) {
+    const ed = await getJson<{ languages?: { key?: string }[] }>(
+      `https://openlibrary.org/isbn/${isbn}.json`
+    );
+    const marc = ed?.languages?.[0]?.key?.split('/').pop();
+    const iso = Object.entries(OL_LANG).find(([, code]) => code === marc)?.[0];
+    if (iso) data.language = iso;
+  }
+
+  const slug = `isbn-${isbn}`;
+  for (const url of [ol?.coverUrl, google?.coverUrl]) {
+    if (url && (await storeCover(env, url, slug))) {
+      data.coverPath = slug;
+      break;
+    }
+  }
+
+  await writeCache(env, isbnKey, data);
+  /* Fill the shelf's key only where it is empty or a miss — see above. */
+  const existing = await readCache(env, data.key);
+  if (!existing?.source) await writeCache(env, data.key, data);
+
+  return data;
 }

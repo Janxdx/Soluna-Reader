@@ -198,9 +198,10 @@ function titleHash(s: string): number {
    same title hash as the height jitter and for the same reason — a shelf
    that re-shuffled its own posture on every launch would read as broken,
    not alive. Two thirds of books stand dead straight; the rest lean up to
-   ±2.4°, which is about where a lean stops being a lean and starts
-   being a fall. */
-const LEAN_MAX = 2.4;
+   ±1.3°. The reference goes to 2.5°, but its books are flat layers that
+   simply paint over one another; ours are real slabs, and a lean that
+   size cuts a visible seam into the neighbour. */
+const LEAN_MAX = 1.3;
 const PUSH_MAX = 8;
 export function stance(title: string): { lean: number; push: number } {
   const h = titleHash(`${title}·stance`);
@@ -303,15 +304,24 @@ export function spineLook(input: LookInput): SpineLook {
   });
   const height = resolvedHeightMm ? metrics.height : jitterHeight(rating);
 
-  const ground =
-    /* The livery wins over the cover's own colours, which sounds backwards
-       and is not: a series livery is the thing the spine *is*, while the
-       cover palette is an inference about what it might be. When a book is
-       a Penguin, drawing it in Penguin orange is not an approximation. */
-    livery?.ground ?? groundFrom(edition.palette) ?? moodColor(mood, dark);
-
-  const ink = livery?.ink ?? inkOn(ground);
-  const accent = livery?.accent ?? (edition.palette?.[1] ?? shade(ground, luma(ground) > 0.5 ? -0.35 : 0.35));
+  /* The cover's own colours win where there is a cover. This used to be
+     the other way round — a series livery is what a spine *is*, the cover
+     palette only an inference about it — and for a Penguin orange it made
+     no difference. But `/penguin/` also matches a Little Black Classic,
+     which is black and white, and the shelf drew it orange with a white
+     band: a guess in the publisher's house colours is still a guess, and
+     the cover in hand is not. So with a palette the livery keeps only what
+     the cover cannot say — its trim height and its imprint — and the face
+     is bound in the cover's colour with no series pattern over it (the
+     spine is cut from the cover image itself; see SpineWall). Without a
+     palette the livery still draws the whole face, as before. */
+  const fromCover = groundFrom(edition.palette);
+  const ground = fromCover ?? livery?.ground ?? moodColor(mood, dark);
+  const ink = fromCover ? inkOn(ground) : (livery?.ink ?? inkOn(ground));
+  const accent = fromCover
+    ? (edition.palette?.[1] ?? shade(ground, luma(ground) > 0.5 ? -0.35 : 0.35))
+    : (livery?.accent ?? shade(ground, luma(ground) > 0.5 ? -0.35 : 0.35));
+  const pattern: LiveryPattern = fromCover ? 'plain' : (livery?.pattern ?? 'plain');
 
   return {
     width: metrics.width,
@@ -321,7 +331,7 @@ export function spineLook(input: LookInput): SpineLook {
     ...stance(rating.title),
     ink,
     accent,
-    pattern: livery?.pattern ?? 'plain',
+    pattern,
     direction: spineDirection(input.language ?? edition.language),
     ...(livery?.imprint ? { imprint: livery.imprint } : {}),
     ...(livery ? { livery } : {}),

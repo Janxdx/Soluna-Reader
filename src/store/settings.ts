@@ -29,6 +29,10 @@ export interface Settings {
       here rather than in the tab's own state for the same reason:
       resetting it on every visit would make it feel like a toy. */
   lookupCoversOnline: boolean;
+  /** Books-per-year targets, by year ("2026" → 24). A map rather than one
+      number so that last year's page still measures against last year's
+      goal after this year's has changed. Synced with the other settings. */
+  readingGoals: Record<string, number>;
 
   set<K extends keyof Settings>(key: K, value: Settings[K]): void;
   setPacer(patch: Partial<PacerConfig>): void;
@@ -48,6 +52,7 @@ export const useSettings = create<Settings>()(
       keepAwake: true,
       pacer: { ...DEFAULT_PACER },
       lookupCoversOnline: true,
+      readingGoals: {},
       set: (key, value) => set({ [key]: value } as Partial<Settings>),
       setPacer: (patch) =>
         set((s) => ({ pacer: { ...s.pacer, ...patch } })),

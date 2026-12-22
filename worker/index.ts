@@ -26,7 +26,7 @@ import {
   requireUser,
 } from './auth';
 import { pull, push, type Changes } from './data';
-import { editionCover, lookupEdition } from './editions';
+import { editionCover, lookupEdition, lookupIsbn } from './editions';
 import { SESSION_TTL, type Env } from './env';
 import { gate } from './limit';
 import {
@@ -229,6 +229,14 @@ async function route(req: Request, env: Env, url: URL, path: string): Promise<Re
         lang: body.lang ?? 'en',
       })
     );
+  }
+
+  /* By ISBN, for a book logged by hand. POST for every reason the one
+     above is, plus one more: a miss also stores a cover in R2. */
+  if (post('/api/isbn')) {
+    await requireUser(env, req);
+    const body = await readJson<{ isbn?: string }>(req);
+    return json(await lookupIsbn(env, String(body.isbn ?? '').slice(0, 40)));
   }
 
   /* Served from our own origin rather than linked to the catalogue's,

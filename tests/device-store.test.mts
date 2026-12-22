@@ -1,3 +1,12 @@
+/* The reader shelf's store, exercised against a real (fake) IndexedDB.
+
+   What is being pinned down here is the rule that replaced "progress only
+   moves forward": position comes from a scan, and where the two shelves
+   disagree the *later* statement wins rather than the further one. The old
+   rule existed because a position derived from a hand-typed page count could
+   not be trusted; a scan can, so turning back to re-read now does what it
+   says instead of being silently refused. */
+
 import 'fake-indexeddb/auto';
 const ROOT = new URL('../src', import.meta.url).pathname;
 
@@ -12,6 +21,7 @@ import { webcrypto } from 'node:crypto';
 const { db } = await import(`${ROOT}/db/index.ts`);
 const { useDevice } = await import(`${ROOT}/store/device.ts`);
 const { useLibrary } = await import(`${ROOT}/store/library.ts`);
+const { percentToLocus } = await import(`${ROOT}/engine/device.ts`);
 
 let fails = 0;
 const check = (name: string, cond: boolean, extra = '') => {
@@ -25,6 +35,8 @@ const spine = [
   { idref: 'b', href: 'b', linear: true, words: 40_000 },
   { idref: 'c', href: 'c', linear: true, words: 30_000 },
 ];
+const at = (p: number) => ({ ...percentToLocus(spine, p), percent: p });
+
 await db.books.put({
   id: 'lib1',
   meta: { title: 'The Dispossessed', author: 'Ursula K. Le Guin', subjects: [] },
@@ -33,141 +45,167 @@ await db.books.put({
 await useLibrary.getState().load();
 await useDevice.getState().load();
 
-// 1 ─ adding a tracked book links it silently
+/* ── 1 ─ a card links itself, and asks for no numbers ─────────────── */
+
 const id = await useDevice.getState().addBook({
   title: 'The Dispossessed: An Ambiguous Utopia',
   author: 'Le Guin, Ursula K.',
-  pages: 400,
-  startPage: 17,
 });
 let book = (await db.deviceBooks.get(id))!;
 check('auto-linked on add', book.bookId === 'lib1', String(book.bookId));
+check('and starts with no position at all', book.locus === undefined, JSON.stringify(book.locus));
 
-// 2 ─ timer survives a "reload": state lives in the database
-await useDevice.getState().start(id, 17);
+/* ── 2 ─ the timer survives a "reload": state lives in the database ─ */
+
+await useDevice.getState().start(id);
 await useDevice.getState().pause();
 const saved = (await db.settings.get('device.timer'))!.value as any;
 check('timer persisted', saved.deviceBookId === id && saved.runningSince === null);
 await useDevice.getState().resume();
-await useDevice.getState().finish(117);   // read pages 17→117, 100 of 384
 
+/* ── 3 ─ a session is two scans, and the words between them ───────── */
+
+await useDevice.getState().finish(at(0.25));
 book = (await db.deviceBooks.get(id))!;
-check('current page moved', book.currentPage === 117);
+check('the scan places the card', Math.abs((book.locus?.percent ?? 0) - 0.25) < 1e-9);
+check('and stamps when it was placed', (book.locusAt ?? 0) > 0);
 
-const prog = await db.progress.get('lib1');
-/* page 17 was the last page read before this session and 117 is the last
-   page read after it, so 101 body pages (17…117) are behind you. */
-const expected = 101 / 384;
-check('library progress = body pages behind you / body pages', Math.abs(prog!.percent - expected) < 1e-6, String(prog!.percent));
-check('lands in the chapter that percentage falls in',
-  prog!.spineIndex === 0 && prog!.wordIndex === Math.round(expected * 100_000),
+let prog = await db.progress.get('lib1');
+check('the library follows the scan', Math.abs(prog!.percent - 0.25) < 1e-9, String(prog!.percent));
+check('landing in the chapter that fraction falls in',
+  prog!.spineIndex === 0 && prog!.wordIndex === 25_000,
   `spine ${prog!.spineIndex} word ${prog!.wordIndex}`);
 
-const mirrors = (await db.sessions.toArray());
+let mirrors = await db.sessions.toArray();
 check('one mirrored library session', mirrors.length === 1, String(mirrors.length));
-check('mirror is attributed to the linked book', mirrors[0].bookId === 'lib1');
-check('mirror is marked as device reading', mirrors[0].source === 'device');
-check('words from the linked book density', mirrors[0].words === Math.round(100 * (100_000 / 384)), String(mirrors[0].words));
+check('attributed to the linked book', mirrors[0].bookId === 'lib1');
+check('marked as read elsewhere', mirrors[0].source === 'device');
+/* the card had no position when the timer started, so there is no distance
+   to measure — the first scan places you, the second one measures you */
+check('the first session has no words to claim', mirrors[0].words === 0, String(mirrors[0].words));
 
-// 3 ─ furthest wins: a backfilled session behind the app must not rewind
-await db.progress.put({ bookId: 'lib1', spineIndex: 2, wordIndex: 100, percent: 0.9, updatedAt: Date.now() });
-await useDevice.getState().logManual({
-  deviceBookId: id, start: Date.now() - 86_400_000, ms: 1_800_000, fromPage: 117, toPage: 150,
+await useDevice.getState().start(id);
+await useDevice.getState().finish(at(0.4));
+mirrors = (await db.sessions.toArray()).sort((a: any, b: any) => a.start - b.start);
+check('the second session is measured between the two scans',
+  mirrors[1].words === 15_000, String(mirrors[1].words));
+
+/* ── 4 ─ the later statement wins, in both directions ─────────────── */
+
+// the app reads on, after the scan
+await new Promise((r) => setTimeout(r, 5));
+await useLibrary.getState().saveProgress({
+  bookId: 'lib1', spineIndex: 2, wordIndex: 0, percent: 0.7, updatedAt: Date.now(),
 });
-const after = await db.progress.get('lib1');
-check('progress did not rewind', after!.percent === 0.9, String(after!.percent));
-check('but the session still counted', (await db.sessions.toArray()).length === 2);
+await new Promise((r) => setTimeout(r, 5));
+book = (await db.deviceBooks.get(id))!;
+check('reading in the app carries the card along',
+  Math.abs((book.locus?.percent ?? 0) - 0.7) < 1e-9, String(book.locus?.percent));
 
-// 4 ─ correcting the page count heals every past session
-await useDevice.getState().updateBook(id, { pages: 800 });
-const healed = await db.sessions.toArray();
-const density = 100_000 / (800 - 17 + 1);
-check('mirrored words recomputed after a page-count fix',
-  healed.every((s: any) => s.words === Math.round(s.pages * density)),
-  JSON.stringify(healed.map((s: any) => [s.pages, s.words])));
+// and now a scan that goes *back* — re-reading a chapter
+await new Promise((r) => setTimeout(r, 5));
+await useDevice.getState().setPosition(id, at(0.55));
+prog = await db.progress.get('lib1');
+check('a scan may move the library backwards, because a scan is a statement',
+  Math.abs(prog!.percent - 0.55) < 1e-9, String(prog!.percent));
 
-// 5 ─ deleting the book takes its mirrors with it
-await useDevice.getState().removeBook(id);
-check('mirrors removed with the book', (await db.sessions.toArray()).length === 0);
-check('tombstones written for sync', (await db.tombstones.toArray()).length === 3,
-  JSON.stringify((await db.tombstones.toArray()).map((t: any) => t.key)));
+// a session backfilled for last week must not disturb this morning's scan
+await useDevice.getState().logManual({
+  deviceBookId: id,
+  start: Date.now() - 7 * 86_400_000,
+  ms: 1_800_000,
+  from: at(0.1),
+  to: at(0.2),
+});
+book = (await db.deviceBooks.get(id))!;
+check('a backfilled session does not rewind a newer scan',
+  Math.abs((book.locus?.percent ?? 0) - 0.55) < 1e-9, String(book.locus?.percent));
+check('but it still counts as reading',
+  (await db.deviceSessions.where('deviceBookId').equals(id).toArray()).length === 3);
+check('with its own words measured',
+  (await db.sessions.toArray()).some((s: any) => s.words === 10_000));
 
-/* ── 6 ─ the two halves of one habit ─────────────────────────────────
+/* ── 5 ─ an unlinked card keeps time and nothing else ─────────────── */
 
-   Everything below is about a reader card and a library book being the same
-   book read in two places, and the four ways that used to go wrong. */
+const orphan = await useDevice.getState().addBook({ title: 'Middlemarch', author: 'George Eliot' });
+check('no library book, no link', (await db.deviceBooks.get(orphan))!.bookId === undefined);
+await useDevice.getState().logManual({
+  deviceBookId: orphan, start: Date.now(), ms: 1_800_000,
+});
+const orphanMirror = (await db.sessions.toArray()).find((s: any) => s.bookId === `device:${orphan}`);
+check('its time still reaches the statistics', orphanMirror?.ms === 1_800_000);
+check('but it claims no words', orphanMirror?.words === 0);
+check('and the card still has no position', (await db.deviceBooks.get(orphan))!.locus === undefined);
+
+/* ── 6 ─ the manual catch-up ──────────────────────────────────────── */
 
 await db.books.put({
-  id: 'lib2',
-  meta: { title: 'Solaris', author: 'Stanislaw Lem', subjects: [] },
-  spine, toc: [], totalWords: 100_000, addedAt: Date.now(), hue: 5, updatedAt: Date.now(),
+  id: 'lib3',
+  meta: { title: 'Middlemarch', author: 'George Eliot', subjects: [] },
+  spine, toc: [], totalWords: 100_000, addedAt: Date.now(), hue: 7, updatedAt: Date.now(),
 });
+await db.progress.put({ bookId: 'lib3', spineIndex: 0, wordIndex: 0, percent: 0.25, updatedAt: Date.now() });
 await useLibrary.getState().load();
 
-// 6a ─ a card added for a book you are already reading starts where you are
-await db.progress.put({ bookId: 'lib2', spineIndex: 1, wordIndex: 30_000, percent: 0.6, updatedAt: Date.now() });
-await useLibrary.getState().load();
-const solaris = await useDevice.getState().addBook({
-  title: 'Solaris', author: 'Stanislaw Lem', pages: 300,
+const result = await useDevice.getState().reconcile();
+check('reconcile links what the matcher can now see', result.linked === 1, JSON.stringify(result));
+book = (await db.deviceBooks.get(orphan))!;
+check('and the card catches up with the library',
+  book.bookId === 'lib3' && Math.abs((book.locus?.percent ?? 0) - 0.25) < 1e-9,
+  `${book.bookId} ${book.locus?.percent}`);
+check('running it again changes nothing',
+  JSON.stringify(await useDevice.getState().reconcile()) === '{"linked":0,"moved":0}');
+
+/* ── 7 ─ deleting takes the mirrors with it ───────────────────────── */
+
+const before = (await db.sessions.toArray()).length;
+await useDevice.getState().removeBook(id);
+check('mirrors removed with the book',
+  (await db.sessions.toArray()).length === before - 3,
+  String((await db.sessions.toArray()).length));
+check('tombstones written for sync',
+  (await db.tombstones.toArray()).length === 4,
+  JSON.stringify((await db.tombstones.toArray()).map((t: any) => t.key)));
+
+/* ── 8 ─ paper, counted in its own pages, and kept to itself ──────── */
+
+/* Same title and author as the library book: a page-counted card must
+   still not link, because linking would swap the pages for a scan. */
+const paperId = await useDevice.getState().addBook({
+  title: 'The Dispossessed',
+  author: 'Ursula K. Le Guin',
+  paperPages: 320,
+  paperPage: 40,
 });
-book = (await db.deviceBooks.get(solaris))!;
-check('a new card starts at the app\u2019s position, not page zero',
-  book.currentPage === 180, `page ${book.currentPage}`);
-check('and the library store was told, not just the database',
-  useLibrary.getState().progress['lib2']?.percent === 0.6);
+let paper = (await db.deviceBooks.get(paperId))!;
+check('a page-counted card is not auto-linked', paper.bookId === undefined, String(paper.bookId));
+check('and keeps its pages', paper.paperPages === 320 && paper.paperPage === 40);
+check('autoLink leaves it alone too', (await useDevice.getState().autoLink()) === 0);
 
-// 6b ─ correcting the length re-derives the position instead of keeping the
-//      figure the old length produced
-await useDevice.getState().updateBook(solaris, { currentPage: 200 });
-check('typing a page moves the library forward',
-  Math.abs((await db.progress.get('lib2'))!.percent - 200 / 300) < 1e-9,
-  String((await db.progress.get('lib2'))!.percent));
+const libBefore = await db.progress.get('lib1');
+await useDevice.getState().start(paperId);
+await useDevice.getState().finish(undefined, '', 72);
+paper = (await db.deviceBooks.get(paperId))!;
+check('the page you stopped on becomes your place', paper.paperPage === 72, String(paper.paperPage));
+const paperSessions = await db.deviceSessions.where('deviceBookId').equals(paperId).toArray();
+check('the session carries both ends',
+  paperSessions.length === 1 && paperSessions[0].paperFrom === 40 && paperSessions[0].paperTo === 72,
+  JSON.stringify(paperSessions.map((s: any) => [s.paperFrom, s.paperTo])));
+check('and has no locus — pages are not text positions', paper.locus === undefined);
+const libAfter = await db.progress.get('lib1');
+check('the library did not move', JSON.stringify(libBefore) === JSON.stringify(libAfter));
 
-await useDevice.getState().updateBook(solaris, { pages: 400 });
-check('correcting the length downward-derives the library position',
-  Math.abs((await db.progress.get('lib2'))!.percent - 0.5) < 1e-9,
-  String((await db.progress.get('lib2'))!.percent));
-check('the library store sees the correction too',
-  Math.abs((useLibrary.getState().progress['lib2']?.percent ?? 0) - 0.5) < 1e-9);
-
-/* and the push back the other way must leave the page you typed alone —
-   this is the loop that used to drag page 200 up to 267 */
-const p2 = (await db.progress.get('lib2'))!;
-await useDevice.getState().pullFromLibrary('lib2', {
-  spineIndex: p2.spineIndex, wordIndex: p2.wordIndex, percent: p2.percent,
-});
-check('a corrected card is not dragged forward by its own old arithmetic',
-  (await db.deviceBooks.get(solaris))!.currentPage === 200,
-  `page ${(await db.deviceBooks.get(solaris))!.currentPage}`);
-
-// 6c ─ but reading further in the app is not ours to rewrite
-await db.progress.put({ bookId: 'lib2', spineIndex: 2, wordIndex: 0, percent: 0.9, updatedAt: Date.now() });
-await useDevice.getState().updateBook(solaris, { pages: 500 });
-check('a correction does not rewind progress the app made on its own',
-  (await db.progress.get('lib2'))!.percent === 0.9,
-  String((await db.progress.get('lib2'))!.percent));
-
-// 6d ─ impossible triples never reach the database
-await useDevice.getState().updateBook(solaris, { currentPage: 9000 });
-book = (await db.deviceBooks.get(solaris))!;
-check('a current page past the end is clamped on the way in',
-  book.currentPage === book.pages, `${book.currentPage}/${book.pages}`);
-
-await useDevice.getState().updateBook(solaris, { startPage: 9000 });
-book = (await db.deviceBooks.get(solaris))!;
-check('a body starting past the end is clamped too',
-  book.startPage === book.pages, `${book.startPage}/${book.pages}`);
-
-// 6e ─ a session that starts past the end is empty, not negative
-await useDevice.getState().updateBook(solaris, { pages: 300, startPage: 1, currentPage: 200 });
+/* Backfilling an older session must not wind the page back. */
 await useDevice.getState().logManual({
-  deviceBookId: solaris, start: Date.now(), ms: 600_000, fromPage: 900, toPage: 950,
+  deviceBookId: paperId, start: Date.now() - 5 * 86_400_000, ms: 1_800_000, paperFrom: 10, paperTo: 30,
 });
-const stray = (await db.deviceSessions.where('deviceBookId').equals(solaris).toArray())[0];
-check('a session cannot cover a negative number of pages',
-  stray.pages >= 0, `${stray.fromPage}\u2192${stray.toPage} = ${stray.pages}`);
-check('nor can its mirror carry negative words',
-  (await db.sessions.toArray()).every((s: any) => s.words >= 0 && s.pages >= 0));
+paper = (await db.deviceBooks.get(paperId))!;
+check('a backfilled session leaves the page where it is', paper.paperPage === 72, String(paper.paperPage));
+
+await useDevice.getState().setPage(paperId, 999);
+paper = (await db.deviceBooks.get(paperId))!;
+check('a page past the end is clamped and finishes the book',
+  paper.paperPage === 320 && paper.finishedAt != null, String(paper.paperPage));
 
 console.log(fails === 0 ? '\nALL PASS' : `\n${fails} FAILURES`);
 process.exit(fails ? 1 : 0);

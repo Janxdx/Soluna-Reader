@@ -9,17 +9,18 @@ import { useRatings } from './store/ratings';
 import { useEditions } from './store/editions';
 import { Library } from './ui/Library';
 import { Stats } from './ui/Stats';
+import { Goals } from './ui/Goals';
 import { Account } from './ui/Account';
 import { Device } from './ui/Device';
 import { Impressum } from './ui/Impressum';
 import { Ratings } from './ui/Ratings';
 import { Reader } from './ui/Reader';
 import { UpdateBanner } from './ui/UpdateBanner';
-import { IconAccount, IconDevice, IconLibrary, IconShelf, IconStats } from './ui/Icons';
+import { IconAccount, IconDevice, IconLibrary, IconShelf, IconStats, IconTarget } from './ui/Icons';
 
-type Tab = 'library' | 'device' | 'shelf' | 'stats' | 'account';
+type Tab = 'library' | 'device' | 'shelf' | 'goals' | 'stats' | 'account';
 
-const TABS: Tab[] = ['library', 'device', 'shelf', 'stats', 'account'];
+const TABS: Tab[] = ['library', 'device', 'shelf', 'goals', 'stats', 'account'];
 
 /* Which tab the address bar is asking for.
 
@@ -133,6 +134,8 @@ export default function App() {
         <Device />
       ) : tab === 'shelf' ? (
         <Ratings />
+      ) : tab === 'goals' ? (
+        <Goals />
       ) : tab === 'stats' ? (
         <Stats />
       ) : (
@@ -153,6 +156,9 @@ export default function App() {
           </button>
           <button className={tab === 'shelf' ? 'on' : ''} onClick={() => setTab('shelf')}>
             <IconShelf size={18} /> Shelf
+          </button>
+          <button className={tab === 'goals' ? 'on' : ''} onClick={() => setTab('goals')}>
+            <IconTarget size={18} /> Goals
           </button>
           <button className={tab === 'stats' ? 'on' : ''} onClick={() => setTab('stats')}>
             <IconStats size={18} /> Statistics

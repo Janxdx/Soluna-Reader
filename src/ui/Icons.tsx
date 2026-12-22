@@ -101,6 +101,14 @@ export const IconFlame = ({ size = 20, className }: P) => (
   </svg>
 );
 
+export const IconTarget = ({ size = 20, className }: P) => (
+  <svg {...base(size)} className={className}>
+    <circle cx="12" cy="12" r="8" />
+    <circle cx="12" cy="12" r="4.4" />
+    <circle cx="12" cy="12" r="0.9" fill="currentColor" />
+  </svg>
+);
+
 export const IconMinus = ({ size = 20, className }: P) => (
   <svg {...base(size)} className={className}>
     <path d="M5 12h14" />

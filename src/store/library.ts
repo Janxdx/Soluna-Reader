@@ -33,6 +33,9 @@ interface LibraryState {
   remove(bookId: string): Promise<void>;
   saveProgress(p: ProgressRecord): Promise<void>;
   recordSession(s: Session): Promise<void>;
+  /** mark a book finished at a moment, or not finished (null) — the goals
+      page's way to count a book the reader closed before the last page */
+  setFinished(bookId: string, at: number | null): Promise<void>;
 }
 
 const uid = (): string =>
@@ -122,6 +125,17 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     changed();
   },
 
+  async setFinished(bookId, at) {
+    const now = Date.now();
+    await db.books.update(bookId, { finishedAt: at ?? undefined, updatedAt: now });
+    set((s) => ({
+      books: s.books.map((b) =>
+        b.id === bookId ? { ...b, finishedAt: at ?? undefined, updatedAt: now } : b
+      ),
+    }));
+    changed();
+  },
+
   async saveProgress(p) {
     await db.progress.put(p);
     set((s) => ({ progress: { ...s.progress, [p.bookId]: p } }));
@@ -146,11 +160,11 @@ export const useLibrary = create<LibraryState>((set, get) => ({
        closes the same loop from the other side rather than opening a new
        kind of coupling — safe as a static import because both sides only
        reach for `getState()` inside action bodies, never at module load. */
-    void useDevice.getState().pullFromLibrary(p.bookId, {
-      spineIndex: p.spineIndex,
-      wordIndex: p.wordIndex,
-      percent: p.percent,
-    });
+    void useDevice.getState().pullFromLibrary(
+      p.bookId,
+      { spineIndex: p.spineIndex, wordIndex: p.wordIndex, percent: p.percent },
+      p.updatedAt
+    );
   },
 
   async recordSession(s) {

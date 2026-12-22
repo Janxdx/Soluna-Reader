@@ -151,9 +151,6 @@ export const RATING_DEFAULT_WORDS = 90_000;
 export const spineWeight = (r: RatingRecord): number =>
   r.words && r.words > 500 ? r.words : RATING_DEFAULT_WORDS;
 
-/** Words per page on a typical paperback — turns an e-reader book into words. */
-export const WORDS_PER_PAGE = 280;
-
 /* ── what a number means ─────────────────────────────────────────── */
 
 /* Shown beside the dial while you drag it. The point is to make the middle

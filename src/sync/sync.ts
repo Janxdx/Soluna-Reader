@@ -29,7 +29,6 @@ import {
   type DeviceSessionRecord,
   type ProgressRecord,
 } from '../db';
-import { bodyPages, pageToPercent } from '../engine/device';
 import type { Session } from '../engine/stats';
 import type { RatingRecord } from '../engine/rating';
 import { useLibrary } from '../store/library';
@@ -37,6 +36,7 @@ import { useDevice } from '../store/device';
 import { useRatings } from '../store/ratings';
 import { useSettings } from '../store/settings';
 import { backend, humanError, syncEnabled } from './client';
+import { validPages } from '../engine/device';
 import { emptyChanges, isEmpty, type Changes, type Cursor } from './backend';
 import {
   bookToRow,
@@ -56,6 +56,16 @@ import {
 } from './mapping';
 
 const META_KEY = 'sync';
+
+/* Bumped whenever the wire rows gain a field. A copy pulled by an older
+   build was stored without it, and the cursor has long since moved past the
+   row, so nothing would ever send it again: the device would go on holding
+   a lossy copy and, sooner or later, pushing it. A device whose stored
+   shape is older re-reads the whole log once. Merging is idempotent, so the
+   only cost is one large pull.
+
+   2 — paper pages, ISBN and the position stamp on reader cards. */
+const WIRE_SHAPE = 2;
 const SETTINGS_AT = 'soluna.settings.at';
 
 interface SyncMeta {
@@ -66,6 +76,8 @@ interface SyncMeta {
   /** which account the local data was last reconciled against */
   userId: string | null;
   lastSyncedAt: number | null;
+  /** the WIRE_SHAPE this device's copies were pulled at */
+  shape?: number;
 }
 
 const defaultMeta = (): SyncMeta => ({
@@ -170,6 +182,10 @@ export const useSync = create<SyncState>((set, get) => ({
           });
         }
 
+        if ((meta.shape ?? 1) < WIRE_SHAPE) {
+          meta = await writeMeta({ cursor: backend.zeroCursor });
+        }
+
         const startedAt = Date.now();
 
         set({ step: 'Downloading changes' });
@@ -185,7 +201,7 @@ export const useSync = create<SyncState>((set, get) => ({
         }
         await clearTombstones();
 
-        await writeMeta({ cursor, pushedAt: startedAt });
+        await writeMeta({ cursor, pushedAt: startedAt, shape: WIRE_SHAPE });
 
         set({ step: 'Syncing books' });
         await syncFiles();
@@ -340,29 +356,8 @@ export async function merge(changes: Changes): Promise<void> {
       }
       continue;
     }
-    if (!local || local.updatedAt <= row.updated_at) {
-      const next = rowToDeviceBook(row) as DeviceBookRecord;
-
-      /* `currentLocus` — the exact spot a scan or a library pull stamped on
-         this card — has no column on the wire, and this is a `put`, which
-         replaces the record rather than patching it. So every sync used to
-         quietly destroy it and drop the card back to estimating its position
-         from the page number alone.
-
-         Keeping it is safe exactly when `recomputeBook` would still trust
-         it: while it agrees with the page the incoming row carries. A row
-         that moved the page somewhere else is describing a different place,
-         and a stale exact answer is worse than an honest estimate. */
-      if (local?.currentLocus) {
-        const tolerance = 1 / bodyPages(next) + 0.0005;
-        const agrees =
-          Math.abs(local.currentLocus.percent - pageToPercent(next, next.currentPage)) <=
-          tolerance;
-        if (agrees) next.currentLocus = local.currentLocus;
-      }
-
-      await db.deviceBooks.put(next);
-    }
+    const merged = mergeCard(local, rowToDeviceBook(row));
+    if (merged) await db.deviceBooks.put(merged);
   }
 
   /* Device sessions are editable, unlike library sessions, so they merge on
@@ -405,6 +400,57 @@ export async function merge(changes: Changes): Promise<void> {
       localStorage.setItem(SETTINGS_AT, String(changes.settings.updated_at));
     }
   }
+}
+
+/**
+ * Fold an incoming reader card into the local copy.
+ *
+ * Not one last-write-wins over the whole row, because a card carries two
+ * kinds of fact on two different clocks. Its labels — title, link, device —
+ * are as recent as `updatedAt`. Where you are — the scanned locus, or a
+ * paper card's page — is as recent as `locusAt`, and a newer row can easily
+ * carry an older position: any device that relabels a stale copy, or
+ * touches one automatically on boot, does exactly that. Whole-row LWW let
+ * such a copy wipe reading done offline on another device (2026-12-21).
+ *
+ * And a field a copy does not have is not known there, rather than gone. A
+ * card pulled by a build older than the field arrives without it; letting
+ * that silence win would delete the field on every device in turn. Removing
+ * a page count is said with 0 (see `DeviceBookRecord.paperPages`).
+ *
+ * Returns the record to store, or null when the local one already is it.
+ */
+export function mergeCard(
+  local: DeviceBookRecord | undefined,
+  incoming: DeviceBookRecord
+): DeviceBookRecord | null {
+  if (!local) return incoming;
+
+  const incomingWins = local.updatedAt <= incoming.updatedAt;
+  const base = incomingWins ? incoming : local;
+  const other = incomingWins ? local : incoming;
+  const out: DeviceBookRecord = { ...base };
+
+  // the position: the later statement, whichever row it rode in on
+  if ((other.locusAt ?? 0) > (base.locusAt ?? 0)) {
+    out.locusAt = other.locusAt;
+    if (other.locus) out.locus = other.locus;
+    if (other.paperPage != null && validPages(other.paperPages)) out.paperPage = other.paperPage;
+  }
+
+  // and nothing one copy knows is lost because the other never heard of it
+  if (!out.locus && other.locus) {
+    out.locus = other.locus;
+    out.locusAt = Math.max(out.locusAt ?? 0, other.locusAt ?? 0) || undefined;
+  }
+  if (out.paperPages == null && other.paperPages != null) {
+    out.paperPages = other.paperPages;
+    out.paperPage = other.paperPage;
+  }
+  if (!out.isbn && other.isbn) out.isbn = other.isbn;
+  if (out.locusAt === undefined) delete out.locusAt;
+
+  return JSON.stringify(out) === JSON.stringify(local) ? null : out;
 }
 
 /* ── collect ─────────────────────────────────────────────────────────
@@ -518,15 +564,16 @@ async function collect(userId: string, since: number): Promise<Changes> {
           id: stone.uid,
           title: '',
           author: '',
-          pages: 1,
-          start_page: 1,
-          current_page: 0,
           book_id: null,
           link_pinned: false,
           device: null,
           added_at: stone.at,
           finished_at: null,
           hue: 0,
+          locus_spine: null,
+          locus_word: null,
+          locus_percent: null,
+          locus_at: null,
           updated_at: stone.at || now,
           deleted: true,
         });
@@ -539,9 +586,12 @@ async function collect(userId: string, since: number): Promise<Changes> {
           start_at: stone.at,
           end_at: stone.at,
           ms: 0,
-          from_page: 0,
-          to_page: 0,
-          pages: 0,
+          from_spine: null,
+          from_word: null,
+          from_percent: null,
+          to_spine: null,
+          to_word: null,
+          to_percent: null,
           words: 0,
           mirror_uid: null,
           note: null,

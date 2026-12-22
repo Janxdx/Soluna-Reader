@@ -117,7 +117,7 @@ function costOf(method: string, path: string): Cost | null {
   /* Method-independent on purpose: it is a POST, and it must stay counted
      as a lookup rather than falling through to the generic write ceiling
      below, which is sized for /api/push. */
-  if (path === '/api/lookup') return 'lookup';
+  if (path === '/api/lookup' || path === '/api/isbn') return 'lookup';
   /* Serving a stored cover is an R2 read like any other. */
   if (path.startsWith('/api/editions/')) return 'fileRead';
 

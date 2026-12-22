@@ -61,9 +61,9 @@ async function nextSeq(env: Env, userId: string): Promise<number> {
    that knows what it already has. */
 
 export async function pull(env: Env, user: User, cursor: number): Promise<PullResult> {
-  const q = (table: string) =>
+  const q = (table: string, columns = '*') =>
     env.DB.prepare(
-      `select * from ${table} where user_id = ? and row_seq > ? order by row_seq`
+      `select ${columns} from ${table} where user_id = ? and row_seq > ? order by row_seq`
     ).bind(user.id, cursor);
 
   const [books, progress, sessions, bookmarks, deviceBooks, deviceSessions, ratings, settings] =
@@ -72,8 +72,26 @@ export async function pull(env: Env, user: User, cursor: number): Promise<PullRe
       q('progress'),
       q('read_sessions'),
       q('bookmarks'),
-      q('device_books'),
-      q('device_sessions'),
+      /* Paper page counts live in side tables (see schema.sql) and are
+         joined back on here, so the wire row does not know they are kept
+         apart. */
+      env.DB.prepare(
+        `select b.*, p.pages as paper_pages, p.page as paper_page, i.isbn as isbn
+           from reader_books b
+           left join reader_book_paper p on p.user_id = b.user_id and p.id = b.id
+           left join reader_book_isbn i on i.user_id = b.user_id and i.id = b.id
+          where b.user_id = ? and b.row_seq > ? order by b.row_seq`
+      ).bind(user.id, cursor),
+      /* the table names the column for the table it points at; the wire row
+         has been `device_book_id` since before the shelf was renamed, and
+         renaming it there would be a second migration for no gain */
+      env.DB.prepare(
+        `select s.*, s.reader_book_id as device_book_id,
+                p.from_page as paper_from, p.to_page as paper_to
+           from reader_sessions s
+           left join reader_session_paper p on p.user_id = s.user_id and p.uid = s.uid
+          where s.user_id = ? and s.row_seq > ? order by s.row_seq`
+      ).bind(user.id, cursor),
       q('ratings'),
       q('settings'),
     ]);
@@ -277,55 +295,85 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
   for (const b of changes.deviceBooks ?? []) {
     stmts.push(
       env.DB.prepare(
-        `insert into device_books (user_id, id, title, author, pages, start_page,
-                                   current_page, book_id, link_pinned, device, added_at,
-                                   finished_at, hue, updated_at, deleted, row_seq)
-         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `insert into reader_books (user_id, id, title, author, book_id, link_pinned,
+                                   device, added_at, finished_at, hue, locus_spine,
+                                   locus_word, locus_percent, locus_at, updated_at,
+                                   deleted, row_seq)
+         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          on conflict(user_id, id) do update set
-           title = excluded.title, author = excluded.author, pages = excluded.pages,
-           start_page = excluded.start_page, current_page = excluded.current_page,
+           title = excluded.title, author = excluded.author,
            book_id = excluded.book_id, link_pinned = excluded.link_pinned,
            device = excluded.device, added_at = excluded.added_at,
            finished_at = excluded.finished_at, hue = excluded.hue,
+           locus_spine = case when ${POSITION_WINS} then excluded.locus_spine else reader_books.locus_spine end,
+           locus_word = case when ${POSITION_WINS} then excluded.locus_word else reader_books.locus_word end,
+           locus_percent = case when ${POSITION_WINS} then excluded.locus_percent else reader_books.locus_percent end,
+           locus_at = case
+             when excluded.locus_at is null then reader_books.locus_at
+             when reader_books.locus_at is null then excluded.locus_at
+             else max(excluded.locus_at, reader_books.locus_at) end,
            updated_at = excluded.updated_at, deleted = excluded.deleted,
            row_seq = excluded.row_seq
-         where excluded.updated_at >= device_books.updated_at`
+         where excluded.updated_at >= reader_books.updated_at`
       ).bind(
         uid,
         str(b.id),
         str(b.title),
         str(b.author),
-        num(b.pages),
-        num(b.start_page),
-        num(b.current_page),
         b.book_id == null ? null : str(b.book_id),
         b.link_pinned ? 1 : 0,
         b.device == null ? null : str(b.device),
         num(b.added_at),
         b.finished_at == null ? null : num(b.finished_at),
         num(b.hue),
+        b.locus_spine == null ? null : num(b.locus_spine),
+        b.locus_word == null ? null : num(b.locus_word),
+        b.locus_percent == null ? null : num(b.locus_percent),
+        b.locus_at == null ? null : num(b.locus_at),
         num(b.updated_at),
         b.deleted ? 1 : 0,
         seq
       )
     );
+    /* The position has its own clock. The upsert above refuses a row whose
+       `updated_at` is older than ours — right for a card's labels, wrong for
+       where you are: a device that relabels a stale copy of a card (or has
+       one touched automatically on boot) carries a fresh `updated_at` and a
+       position days out of date, and the reading done since, on a device
+       that was offline, would then be refused for arriving second. So a
+       later `locus_at` gets in even when the rest of its row does not. */
+    if (b.locus_at != null && !b.deleted) {
+      stmts.push(positionStmt(env, uid, b, seq));
+    }
+    /* Only when the client sent the fields at all. A build from before
+       paper pages omits them, and writing its silence as nulls would wipe
+       the page count another device had set. */
+    if ('paper_pages' in b && !b.deleted) {
+      stmts.push(paperBookStmt(env, uid, b));
+    }
+    if ('isbn' in b && !b.deleted) {
+      stmts.push(isbnBookStmt(env, uid, b));
+    }
   }
 
   for (const s of changes.deviceSessions ?? []) {
     stmts.push(
       env.DB.prepare(
-        `insert into device_sessions (user_id, uid, device_book_id, start_at, end_at, ms,
-                                      from_page, to_page, pages, words, mirror_uid, note,
+        `insert into reader_sessions (user_id, uid, reader_book_id, start_at, end_at, ms,
+                                      from_spine, from_word, from_percent, to_spine,
+                                      to_word, to_percent, words, mirror_uid, note,
                                       updated_at, deleted, row_seq)
-         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          on conflict(user_id, uid) do update set
-           device_book_id = excluded.device_book_id, start_at = excluded.start_at,
-           end_at = excluded.end_at, ms = excluded.ms, from_page = excluded.from_page,
-           to_page = excluded.to_page, pages = excluded.pages, words = excluded.words,
-           mirror_uid = excluded.mirror_uid, note = excluded.note,
-           updated_at = excluded.updated_at, deleted = excluded.deleted,
-           row_seq = excluded.row_seq
-         where excluded.updated_at >= device_sessions.updated_at`
+           reader_book_id = excluded.reader_book_id, start_at = excluded.start_at,
+           end_at = excluded.end_at, ms = excluded.ms,
+           from_spine = excluded.from_spine, from_word = excluded.from_word,
+           from_percent = excluded.from_percent, to_spine = excluded.to_spine,
+           to_word = excluded.to_word, to_percent = excluded.to_percent,
+           words = excluded.words, mirror_uid = excluded.mirror_uid,
+           note = excluded.note, updated_at = excluded.updated_at,
+           deleted = excluded.deleted, row_seq = excluded.row_seq
+         where excluded.updated_at >= reader_sessions.updated_at`
       ).bind(
         uid,
         str(s.uid),
@@ -333,9 +381,12 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
         num(s.start_at),
         num(s.end_at),
         num(s.ms),
-        num(s.from_page),
-        num(s.to_page),
-        num(s.pages),
+        s.from_spine == null ? null : num(s.from_spine),
+        s.from_word == null ? null : num(s.from_word),
+        s.from_percent == null ? null : num(s.from_percent),
+        s.to_spine == null ? null : num(s.to_spine),
+        s.to_word == null ? null : num(s.to_word),
+        s.to_percent == null ? null : num(s.to_percent),
         num(s.words),
         s.mirror_uid == null ? null : str(s.mirror_uid),
         s.note == null ? null : str(s.note),
@@ -344,6 +395,9 @@ export async function push(env: Env, user: User, changes: Partial<Changes>): Pro
         seq
       )
     );
+    if ('paper_to' in s && !s.deleted) {
+      stmts.push(paperSessionStmt(env, uid, s));
+    }
   }
 
   for (const r of changes.ratings ?? []) {
@@ -417,4 +471,106 @@ export async function forgetBookFiles(env: Env, user: User, bookId: string): Pro
     `${user.id}/${bookId}.epub`,
     `${user.id}/${bookId}.cover`,
   ]);
+}
+
+/* ── the position, on its own clock ──────────────────────────────────
+
+   A scan's locus, or a paper card's page, is the one thing on a card that
+   says where you are, and `locus_at` is when it was said. The incoming
+   position wins when it is at least as recent as the stored one; an absent
+   locus (a paper card, or a device that has never seen one) never replaces
+   a present one — absent means "not known here", not "gone". */
+
+const POSITION_WINS =
+  `excluded.locus_percent is not null and ` +
+  `coalesce(excluded.locus_at, 0) >= coalesce(reader_books.locus_at, 0)`;
+
+function positionStmt(env: Env, uid: string, b: Row, seq: number): D1PreparedStatement {
+  const pct = b.locus_percent == null ? null : num(b.locus_percent);
+  return env.DB.prepare(
+    `update reader_books set
+       locus_spine = case when ? is null then locus_spine else ? end,
+       locus_word = case when ? is null then locus_word else ? end,
+       locus_percent = coalesce(?, locus_percent),
+       locus_at = ?, row_seq = ?
+     where user_id = ? and id = ? and deleted = 0 and ? > coalesce(locus_at, 0)`
+  ).bind(
+    pct, b.locus_spine == null ? 0 : num(b.locus_spine),
+    pct, b.locus_word == null ? 0 : num(b.locus_word),
+    pct,
+    num(b.locus_at), seq,
+    uid, str(b.id), num(b.locus_at)
+  );
+}
+
+/* ── paper pages, beside the reader shelf ────────────────────────────
+
+   Two fields, two clocks. The page count is a label and follows the parent
+   row's `updated_at`; the page is the position and follows `locus_at`, set
+   by the statements above. A build from before `locus_at` covered pages
+   sends none, and then the row's own guard stands in for it — but only
+   while no stamped page has been stored, or an old build's relabelling
+   would wind back a page a newer one placed.
+
+   A null never clears anything. It is what a device sends for a field it
+   does not hold — a copy pulled by a build that predates the field is the
+   usual way to end up like that — and on 2026-12-21 exactly that silence
+   was written over a page count and a page set on another device. Removing
+   a page count is said with 0. */
+
+const optInt = (v: unknown): number | null =>
+  v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v));
+
+function paperBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
+  const id = str(b.id);
+  const at = b.locus_at == null ? null : num(b.locus_at);
+  const updatedAt = num(b.updated_at);
+  const parent = 'select 1 from reader_books r where r.user_id = ? and r.id = ?';
+  return env.DB.prepare(
+    `insert into reader_book_paper (user_id, id, pages, page)
+       select ?, ?, ?, ?
+        where exists (${parent})
+     on conflict(user_id, id) do update set
+       pages = case when exists (${parent} and r.updated_at = ?)
+                    then coalesce(excluded.pages, reader_book_paper.pages)
+                    else reader_book_paper.pages end,
+       page = case
+                when ? is not null then
+                  case when exists (${parent} and r.locus_at = ?)
+                       then coalesce(excluded.page, reader_book_paper.page)
+                       else reader_book_paper.page end
+                when exists (${parent} and r.updated_at = ? and r.locus_at is null)
+                  then coalesce(excluded.page, reader_book_paper.page)
+                else reader_book_paper.page end`
+  ).bind(
+    uid, id, optInt(b.paper_pages), optInt(b.paper_page),
+    uid, id,
+    uid, id, updatedAt,
+    at, uid, id, at,
+    uid, id, updatedAt
+  );
+}
+
+/* A null never clears a stored ISBN: a device that has not learned the
+   card's ISBN yet still pushes the card when it edits it, and that silence
+   is not a request to forget. Nothing in the app removes an ISBN. */
+function isbnBookStmt(env: Env, uid: string, b: Row): D1PreparedStatement {
+  const isbn = typeof b.isbn === 'string' && /^\d{13}$/.test(b.isbn) ? b.isbn : null;
+  return env.DB.prepare(
+    `insert into reader_book_isbn (user_id, id, isbn)
+       select ?, ?, ?
+        where exists (select 1 from reader_books
+                       where user_id = ? and id = ? and updated_at = ?)
+     on conflict(user_id, id) do update set isbn = coalesce(excluded.isbn, reader_book_isbn.isbn)`
+  ).bind(uid, str(b.id), isbn, uid, str(b.id), num(b.updated_at));
+}
+
+function paperSessionStmt(env: Env, uid: string, s: Row): D1PreparedStatement {
+  return env.DB.prepare(
+    `insert into reader_session_paper (user_id, uid, from_page, to_page)
+       select ?, ?, ?, ?
+        where exists (select 1 from reader_sessions
+                       where user_id = ? and uid = ? and updated_at = ?)
+     on conflict(user_id, uid) do update set from_page = excluded.from_page, to_page = excluded.to_page`
+  ).bind(uid, str(s.uid), optInt(s.paper_from), optInt(s.paper_to), uid, str(s.uid), num(s.updated_at));
 }

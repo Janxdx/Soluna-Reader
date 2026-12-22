@@ -165,8 +165,10 @@ export function Stats() {
           </div>
 
           <div className="card">
-            <div className="k">Pages turned</div>
-            <div className="v num">{formatCount(t.pages)}</div>
+            <div className="k">Words a day</div>
+            <div className="v num">
+              {formatCount(t.daysRead ? Math.round(t.words / t.daysRead) : 0)}
+            </div>
             <div className="sub">peak hour {formatHour(peakHour)}</div>
           </div>
         </div>

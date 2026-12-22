@@ -103,10 +103,12 @@ export function EditionCard({ title, author, language, publisher, bookId }: Prop
             the lookup never ran — and those are three different problems.
             It is also the honest answer to "why is this one grey". */}
         <p className="edition-livery">
-          {livery
-            ? `Drawn on the shelf as ${livery.label}`
-            : d?.palette?.length || d?.edgeTexture
-              ? 'Drawn on the shelf in its own cover colours'
+          {d?.palette?.length || d?.edgeTexture
+            ? livery
+              ? `Drawn on the shelf in its own cover colours, at ${livery.label}'s height`
+              : 'Drawn on the shelf in its own cover colours'
+            : livery
+              ? `Drawn on the shelf as ${livery.label}`
               : coverUrl
                 ? 'No usable colour in the cover — drawn by mood'
                 : 'No cover found — drawn by mood'}

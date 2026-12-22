@@ -7,7 +7,7 @@
 
 import {
   DEFAULT_HEIGHT_MM, MATCH_FLOOR, editionKey, editionSlug, liveryFor,
-  normalizeAuthor, normalizeTitle, pickCandidate, realMetrics, scoreCandidate,
+  normalizeAuthor, normalizeIsbn, normalizeTitle, pickCandidate, realMetrics, scoreCandidate,
   spineDirection, thicknessMm,
 } from '../src/engine/edition.ts';
 import { groundFrom, inkOn, luma, shade, spineLook } from '../src/engine/spine.ts';
@@ -229,8 +229,21 @@ const shelfLook = spineLook({
   language: 'de',
 });
 ok('a known book says so', shelfLook.real);
-eq('a Reclam is drawn in Reclam yellow',
-  shelfLook.background.toLowerCase().includes('#f2c900'), true);
+/* The cover in hand beats the series' house colour: `/penguin/` also
+   matches a Little Black Classic, and a shelf that drew that one orange
+   was guessing where it could have looked. The livery keeps its imprint
+   and its trim height, which the cover cannot say. */
+eq('a Reclam with a cover is drawn in the cover\'s own colour',
+  shelfLook.background.toLowerCase().includes('#8a3324'), true);
+eq('and not in a series pattern', shelfLook.pattern, 'plain');
+const noCover = spineLook({
+  rating,
+  dark: false,
+  edition: { key: 'k', publisher: 'Reclam', pageCount: 96 },
+  language: 'de',
+});
+eq('a Reclam without a cover is drawn in Reclam yellow',
+  noCover.background.toLowerCase().includes('#f2c900'), true);
 eq('and carries its imprint', shelfLook.imprint, 'Reclam');
 eq('and reads downwards', shelfLook.direction, 'down');
 ok('and stands shorter than a novel of unknown trim size',
@@ -263,6 +276,20 @@ const colourOnly = spineLook({
 });
 ok('a cover with no page count is still drawn for real', colourOnly.real);
 ok('and uses the cover colour', colourOnly.background.includes('#8a3324'));
+
+/* ── ISBN ───────────────────────────────────────────────────────────
+   Typed by hand or read off the back by the keyboard's Scan Text, so the
+   input is messy and a wrong digit is the common case. One book must come
+   out as one key whichever of its two numbers was typed. */
+
+eq('a plain ISBN-13 passes', normalizeIsbn('9783596905317'), '9783596905317');
+eq('hyphens, spaces and the prefix go', normalizeIsbn('ISBN 978-3-596-90531-7'), '9783596905317');
+eq('ISBN-10 → 13 for a known pair', normalizeIsbn('0-306-40615-2'), '9780306406157');
+eq('an X check digit is read as ten', normalizeIsbn('080442957X'), '9780804429573');
+eq('a wrong check digit is refused', normalizeIsbn('9783596905318'), null);
+eq('two swapped neighbours are refused', normalizeIsbn('0-306-40651-2'), null);
+eq('twelve digits are not an ISBN', normalizeIsbn('978359690531'), null);
+eq('a 979 prefix is fine', normalizeIsbn('979-10-90636-07-1'), '9791090636071');
 
 console.log(fails ? `\n${fails} failing` : '\nall passing');
 if (fails) process.exit(1);

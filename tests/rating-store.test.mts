@@ -100,8 +100,6 @@ check('and off again', (await db.ratings.get(id))!.favourite === false);
 const deviceId = await useDevice.getState().addBook({
   title: 'The Books of Jacob',
   author: 'Olga Tokarczuk',
-  pages: 928,
-  startPage: 13,
 });
 await useLibrary.getState().load();
 await useDevice.getState().load();
@@ -109,8 +107,12 @@ await useDevice.getState().load();
 let list = rateableBooks();
 check('both shelves are offered', list.length === 3, String(list.length));
 check('finished books come first', list[0].bookId === 'lib1');
-check('the reader book carries an estimated length',
-  (list.find((b: any) => b.deviceBookId === deviceId)?.words ?? 0) > 200_000);
+/* It used to carry one: its page count times an assumed words-per-page,
+   which the shelf drew as the book's thickness — a made-up number rendered
+   as a measurement. A card outside the library has no length anyone knows,
+   and the shelf already knows how to draw a book whose length it doesn't. */
+check('a reader book outside the library claims no length',
+  list.find((b: any) => b.deviceBookId === deviceId)?.words === undefined);
 
 // once the reader book is linked to a library book it is the same book,
 // and must not appear on the list twice

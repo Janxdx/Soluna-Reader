@@ -85,15 +85,27 @@ export interface DeviceBookRow {
   id: string;
   title: string;
   author: string;
-  pages: number;
-  start_page: number;
-  current_page: number;
   book_id: string | null;
   link_pinned: boolean;
   device: string | null;
   added_at: number;
   finished_at: number | null;
   hue: number;
+  /* The position, and the moment it was stated. Null together: a card that
+     has never been scanned and never been linked to anything you have read
+     has no position, which is a state worth carrying across devices rather
+     than flattening to zero. */
+  locus_spine: number | null;
+  locus_word: number | null;
+  locus_percent: number | null;
+  locus_at: number | null;
+  /* A paper card's own page count and page, kept server-side in a side
+     table (worker/schema.sql). Optional on the wire: a tombstone carries
+     neither, and the server leaves the side row alone when they are absent. */
+  paper_pages?: number | null;
+  paper_page?: number | null;
+  /* the copy's ISBN, likewise in a side table and likewise optional */
+  isbn?: string | null;
   updated_at: number;
   deleted: boolean;
   synced_at?: string;
@@ -106,10 +118,17 @@ export interface DeviceSessionRow {
   start_at: number;
   end_at: number;
   ms: number;
-  from_page: number;
-  to_page: number;
-  pages: number;
+  /* the two scans the session ran between; either end may be absent */
+  from_spine: number | null;
+  from_word: number | null;
+  from_percent: number | null;
+  to_spine: number | null;
+  to_word: number | null;
+  to_percent: number | null;
   words: number;
+  /* page numbers at either end, for a paper card; see DeviceBookRow */
+  paper_from?: number | null;
+  paper_to?: number | null;
   mirror_uid: string | null;
   note: string | null;
   updated_at: number;
@@ -204,7 +223,12 @@ export const sessionToRow = (s: Session, userId: string): SessionRow => ({
   end_at: s.end,
   ms: Math.round(s.ms),
   words: Math.round(s.words),
-  pages: Math.round(s.pages),
+  /* The column outlives the field. `pages` meant screenfuls for app reading
+     and paper pages for reading elsewhere, which is two different things
+     under one name, so nothing counts it any more — but the D1 column is
+     `not null`, and dropping a column is the one schema change this file's
+     idempotence cannot express. Zero, for ever. */
+  pages: 0,
   paced_ms: Math.round(s.pacedMs),
   source: s.source ?? 'app',
 });
@@ -216,7 +240,6 @@ export const rowToSession = (r: SessionRow): Session => ({
   end: r.end_at,
   ms: r.ms,
   words: r.words,
-  pages: r.pages,
   pacedMs: r.paced_ms,
   source: r.source === 'device' ? 'device' : 'app',
 });
@@ -228,15 +251,19 @@ export const deviceBookToRow = (b: DeviceBookRecord, userId: string): DeviceBook
   id: b.id,
   title: b.title,
   author: b.author,
-  pages: b.pages,
-  start_page: b.startPage,
-  current_page: b.currentPage,
   book_id: b.bookId ?? null,
   link_pinned: b.linkPinned ?? false,
   device: b.device ?? null,
   added_at: b.addedAt,
   finished_at: b.finishedAt ?? null,
   hue: b.hue,
+  locus_spine: b.locus?.spineIndex ?? null,
+  locus_word: b.locus?.wordIndex ?? null,
+  locus_percent: b.locus?.percent ?? null,
+  locus_at: b.locusAt ?? null,
+  paper_pages: b.paperPages ?? null,
+  paper_page: b.paperPage ?? null,
+  isbn: b.isbn ?? null,
   updated_at: b.updatedAt,
   deleted: false,
 });
@@ -245,15 +272,26 @@ export const rowToDeviceBook = (r: DeviceBookRow): DeviceBookRecord => ({
   id: r.id,
   title: r.title,
   author: r.author,
-  pages: r.pages,
-  startPage: r.start_page,
-  currentPage: r.current_page,
   ...(r.book_id ? { bookId: r.book_id } : {}),
   ...(r.link_pinned ? { linkPinned: true } : {}),
   ...(r.device ? { device: r.device } : {}),
   addedAt: r.added_at,
   ...(r.finished_at ? { finishedAt: r.finished_at } : {}),
   hue: r.hue,
+  ...(r.locus_percent != null
+    ? {
+        locus: {
+          spineIndex: r.locus_spine ?? 0,
+          wordIndex: r.locus_word ?? 0,
+          percent: r.locus_percent,
+        },
+        locusAt: r.locus_at ?? r.updated_at,
+      }
+    : r.locus_at != null
+      ? { locusAt: r.locus_at } // a paper card's page, which has no locus
+      : {}),
+  ...(r.paper_pages != null ? { paperPages: r.paper_pages, paperPage: r.paper_page ?? 0 } : {}),
+  ...(r.isbn ? { isbn: r.isbn } : {}),
   updatedAt: r.updated_at,
 });
 
@@ -267,10 +305,15 @@ export const deviceSessionToRow = (
   start_at: s.start,
   end_at: s.end,
   ms: Math.round(s.ms),
-  from_page: s.fromPage,
-  to_page: s.toPage,
-  pages: s.pages,
+  from_spine: s.from?.spineIndex ?? null,
+  from_word: s.from?.wordIndex ?? null,
+  from_percent: s.from?.percent ?? null,
+  to_spine: s.to?.spineIndex ?? null,
+  to_word: s.to?.wordIndex ?? null,
+  to_percent: s.to?.percent ?? null,
   words: Math.round(s.words),
+  paper_from: s.paperFrom ?? null,
+  paper_to: s.paperTo ?? null,
   mirror_uid: s.mirrorUid ?? null,
   note: s.note ?? null,
   updated_at: s.updatedAt,
@@ -283,10 +326,14 @@ export const rowToDeviceSession = (r: DeviceSessionRow): DeviceSessionRecord => 
   start: r.start_at,
   end: r.end_at,
   ms: r.ms,
-  fromPage: r.from_page,
-  toPage: r.to_page,
-  pages: r.pages,
+  ...(r.from_percent != null
+    ? { from: { spineIndex: r.from_spine ?? 0, wordIndex: r.from_word ?? 0, percent: r.from_percent } }
+    : {}),
+  ...(r.to_percent != null
+    ? { to: { spineIndex: r.to_spine ?? 0, wordIndex: r.to_word ?? 0, percent: r.to_percent } }
+    : {}),
   words: r.words,
+  ...(r.paper_to != null ? { paperFrom: r.paper_from ?? 0, paperTo: r.paper_to } : {}),
   ...(r.mirror_uid ? { mirrorUid: r.mirror_uid } : {}),
   ...(r.note ? { note: r.note } : {}),
   updatedAt: r.updated_at,
