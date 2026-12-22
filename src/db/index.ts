@@ -115,14 +115,22 @@ export interface DeviceBookRecord {
   /** when `locus` was last stated, epoch ms. Its own stamp rather than
       `updatedAt`, because renaming a card must not make its position look
       newer than a chapter you read in the app since. This is the whole of
-      the merge rule between the two shelves: the later statement wins. */
+      the merge rule between the two shelves: the later statement wins.
+
+      On a paper card it dates `paperPage` instead, which is that card's
+      position. Sync merges the position by this stamp and the rest of the
+      card by `updatedAt`, so a device that only relabels a stale copy
+      cannot wind back where you are (see `mergeCard` in sync/sync.ts). */
   locusAt?: number;
 
   /** A printed book's own page count, typed in when the card was added.
       Only ever used on a card with no library book behind it — paper read
       as paper, measured in its own pages and never translated into a
       position in the app's text. That translation is what the locus model
-      above replaced, and it stays replaced: these numbers do not cross. */
+      above replaced, and it stays replaced: these numbers do not cross.
+
+      0 means the count was removed on purpose; absent means this device
+      has never been told, and sync fills it in from one that has. */
   paperPages?: number;
   /** the page you are on, out of `paperPages` */
   paperPage?: number;

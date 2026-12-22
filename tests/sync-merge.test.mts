@@ -369,6 +369,64 @@ await merge({
     sess?.paperFrom === 60 && sess?.paperTo === 88, JSON.stringify(sess));
 }
 
+/* ── the incident of 2026-12-21, client side ──────────────────────────
+
+   A phone read 62 pages offline. An iPad holding a copy pulled by an old
+   build — no page count, no ISBN — touched it on boot and pushed it with a
+   fresh `updated_at`. The phone then pulled that row. Whole-row LWW let it
+   replace the card, and with it the page and the page count. */
+await db.deviceBooks.put({
+  id: 'hp', title: 'HP', author: 'R', addedAt: 1, hue: 0,
+  paperPages: 400, paperPage: 390, locusAt: 500, isbn: '9781408845646', updatedAt: 500,
+} as any);
+await merge({
+  ...emptyChanges(),
+  deviceBooks: [{ ...cardRow, id: 'hp', title: 'HP (renamed)', locus_spine: null, locus_word: null,
+    locus_percent: null, locus_at: null, paper_pages: null, paper_page: null, isbn: null, updated_at: 900 }],
+});
+{
+  const got = await db.deviceBooks.get('hp');
+  check('a newer row from a copy that never had the pages does not erase them',
+    got?.paperPages === 400 && got?.paperPage === 390 && got?.isbn === '9781408845646',
+    JSON.stringify(got));
+  check('but its newer label is taken', got?.title === 'HP (renamed)');
+}
+
+// the same row, but carrying an older page it does know about
+await merge({
+  ...emptyChanges(),
+  deviceBooks: [{ ...cardRow, id: 'hp', title: 'HP', locus_spine: null, locus_word: null,
+    locus_percent: null, locus_at: 100, paper_pages: 400, paper_page: 328, isbn: null, updated_at: 950 }],
+});
+check('an older page on a newer row does not wind the place back',
+  (await db.deviceBooks.get('hp'))?.paperPage === 390);
+
+// and the other way round: local relabelled since, the incoming page is later
+await db.deviceBooks.update('hp', { title: 'Mine', updatedAt: 2000 });
+await merge({
+  ...emptyChanges(),
+  deviceBooks: [{ ...cardRow, id: 'hp', title: 'HP', locus_spine: null, locus_word: null,
+    locus_percent: null, locus_at: 1500, paper_pages: 400, paper_page: 395, isbn: null, updated_at: 1500 }],
+});
+{
+  const got = await db.deviceBooks.get('hp');
+  check('a later page arriving on an older row still lands',
+    got?.paperPage === 395 && got?.locusAt === 1500 && got?.title === 'Mine', JSON.stringify(got));
+}
+
+// a scanned locus is kept the same way
+await db.deviceBooks.put({
+  id: 'med', title: 'Meditations', author: 'MA', addedAt: 1, hue: 0, bookId: 'lib',
+  locus: { spineIndex: 6, wordIndex: 13985, percent: 0.25 }, locusAt: 300, updatedAt: 300,
+} as any);
+await merge({
+  ...emptyChanges(),
+  deviceBooks: [{ ...cardRow, id: 'med', title: 'Meditations', book_id: 'lib', locus_spine: null,
+    locus_word: null, locus_percent: null, locus_at: null, updated_at: 300 }],
+});
+check('an equal-stamped row with no locus does not wipe a scanned one',
+  (await db.deviceBooks.get('med'))?.locus?.percent === 0.25);
+
 check('sync starts idle', useSync.getState().status === 'idle');
 
 console.log(fails === 0 ? '\nALL PASS' : `\n${fails} FAILED`);

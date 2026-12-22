@@ -287,7 +287,9 @@ export const rowToDeviceBook = (r: DeviceBookRow): DeviceBookRecord => ({
         },
         locusAt: r.locus_at ?? r.updated_at,
       }
-    : {}),
+    : r.locus_at != null
+      ? { locusAt: r.locus_at } // a paper card's page, which has no locus
+      : {}),
   ...(r.paper_pages != null ? { paperPages: r.paper_pages, paperPage: r.paper_page ?? 0 } : {}),
   ...(r.isbn ? { isbn: r.isbn } : {}),
   updatedAt: r.updated_at,
