@@ -231,6 +231,8 @@ export const useDevice = create<DeviceState>((set, get) => ({
     const paperPage = clampPage(page, pages);
     await db.deviceBooks.update(id, {
       paperPage,
+      // the page is this card's position, and is stamped like one
+      locusAt: Date.now(),
       updatedAt: Date.now(),
       ...(paperPage >= pages ? { finishedAt: Date.now() } : {}),
     });
@@ -247,10 +249,14 @@ export const useDevice = create<DeviceState>((set, get) => ({
   },
 
   async link(id, bookId) {
+    const before = await db.deviceBooks.get(id);
     await db.deviceBooks.update(id, {
       bookId: bookId ?? undefined,
       linkPinned: true,
       updatedAt: Date.now(),
+      /* a paper card's stamp dates its page, which a linked card ignores;
+         left in place it would make the app's own position look older */
+      ...(before && !before.locus ? { locusAt: undefined } : {}),
     });
     const linked = await db.deviceBooks.get(id);
     if (linked) await adoptPosition(linked);
@@ -420,7 +426,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
     /* The page a session ended on is where you are — unless a session
        that ended later already said otherwise. Backfilling last Tuesday
        must not wind the bookmark back from where you are tonight. */
-    if (paged && record.paperTo != null) {
+    if (paged && record.paperTo != null && (book.locusAt ?? 0) <= statedAt) {
       const later = await db.deviceSessions
         .where('deviceBookId')
         .equals(deviceBookId)
@@ -429,6 +435,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
       if (!later) {
         await db.deviceBooks.update(deviceBookId, {
           paperPage: record.paperTo,
+          locusAt: statedAt,
           updatedAt: Date.now(),
           ...(record.paperTo >= pages ? { finishedAt: Date.now() } : {}),
         });

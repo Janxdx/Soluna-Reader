@@ -1595,7 +1595,11 @@ function EditForm({
                     paperPages: pageCount,
                     paperPage: clampPage(book.paperPage ?? 0, pageCount),
                   }
-                : { paperPages: undefined, paperPage: undefined }
+                : /* 0, not undefined: an absent field means "this device
+                     doesn't know", and sync fills it in from one that does */
+                  book.paperPages
+                  ? { paperPages: 0 }
+                  : {}
               : {}),
           })
         }
