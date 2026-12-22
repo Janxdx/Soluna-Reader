@@ -818,6 +818,52 @@ and `tests/goals.test.mts` pins it.
 
 No schema change, so `npm run db:local` is not needed.
 
+## A stale iPad erased two reading positions (2026-12-21)
+
+Jan read Harry Potter on the phone offline in a plane; an iPad that had been
+off for weeks was signed in first. Afterwards Harry Potter (paper card) had
+no page count and no page on any device, and Meditations no position, while
+the flight's 1.5 h session survived in the statistics. Read out of D1: the
+HP card was last written at 23:06 with `updated_at` newer than everything
+and `reader_book_paper` set to **null/null**, while every session row still
+carried its pages (last one: p. 328 → 390).
+
+The mechanism, which is general and not specific to the iPad:
+
+- **A copy pulled by an older build is lossy for ever.** The iPad's cached
+  PWA ran the pre-paper bundle first (navigations are cache-first; the update
+  waits for a tap), pulled the card without page fields, and the cursor moved
+  past the row. The new build then touched the card on boot (the ISBN
+  back-fill in `Device.tsx`) → fresh `updated_at` → pushed `paper_pages:
+  null`, which the server wrote as a deliberate clear.
+- **Whole-row LWW let a relabel beat a position.** The phone's real page
+  then arrived "older" and was refused; the phone pulled the iPad's row and
+  lost its own copy too.
+
+The fix is three rules, server (`worker/data.ts`) and client (`mergeCard` in
+`sync/sync.ts`) alike:
+
+- **The position has its own clock.** Labels follow `updated_at`; the locus,
+  and a paper card's page, follow `locus_at` (`setPage`/`logManual` now
+  stamp it). `positionStmt` lets a later position in even when its row is
+  refused.
+- **Absent is "not known here", not "gone".** A null paper count, page or
+  ISBN never overwrites a stored one; removing a page count is said with 0.
+- **`WIRE_SHAPE`** in `sync.ts`: bump it whenever the wire rows gain a field.
+  A device below it re-pulls the whole log once, which heals lossy copies.
+
+`tests/sync-server.test.mts` runs the real `push`/`pull` SQL on
+`node:sqlite` against `worker/schema.sql` and replays the incident; it fails
+six ways on the old code. (`HttpError` lost its parameter property for this:
+Node's type stripping cannot run one.)
+
+Not covered: an automatic write on a stale copy can still change *labels*
+(title, link, finished) until that device has synced. The migrated v7 locus
+was also never pushed (the migration keeps `updatedAt`), so a device-local
+position from that migration could be overwritten by an equal-stamped row —
+probably what happened to Meditations. No schema change, so `npm run
+db:local` is not needed.
+
 ## Stale branches
 
 `feat/page-scan`, `fix/missing-ratings-table`, `feat/device-sync`,
