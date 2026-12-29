@@ -42,6 +42,7 @@ import {
 } from '../engine/device';
 import type { Session } from '../engine/stats';
 import { useLibrary } from './library';
+import { sessionEnded } from '../sync/signal';
 
 const changed = (): void => {
   dispatchEvent(new CustomEvent('soluna:changed'));
@@ -454,6 +455,7 @@ export const useDevice = create<DeviceState>((set, get) => ({
       },
     });
     changed();
+    sessionEnded();
   },
 
   async pullFromLibrary(bookId, locus, at) {

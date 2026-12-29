@@ -11,6 +11,7 @@ import {
 import { parseEpub } from '../engine/epub/parse';
 import type { Session } from '../engine/stats';
 import { useDevice } from './device';
+import { sessionEnded } from '../sync/signal';
 
 /* Announce a local write. The sync module listens and pushes shortly after;
    going through an event rather than importing it keeps the library store
@@ -173,5 +174,6 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     const id = await db.sessions.add(record);
     set((state) => ({ sessions: [...state.sessions, { ...record, id: id as number }] }));
     changed();
+    sessionEnded();
   },
 }));
