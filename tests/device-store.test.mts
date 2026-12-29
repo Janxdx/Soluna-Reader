@@ -12,7 +12,8 @@ const ROOT = new URL('../src', import.meta.url).pathname;
 
 // zustand stores touch window/localStorage; give them a minimal home
 (globalThis as any).window = globalThis;
-(globalThis as any).dispatchEvent = () => true;
+const events: string[] = [];
+(globalThis as any).dispatchEvent = (e: Event) => { events.push(e.type); return true; };
 (globalThis as any).addEventListener = () => {};
 import { webcrypto } from 'node:crypto';
 (globalThis as any).crypto ??= webcrypto;
@@ -206,6 +207,26 @@ await useDevice.getState().setPage(paperId, 999);
 paper = (await db.deviceBooks.get(paperId))!;
 check('a page past the end is clamped and finishes the book',
   paper.paperPage === 320 && paper.finishedAt != null, String(paper.paperPage));
+
+/* ── the end of a session asks for a sync at once ─────────────────── */
+
+const ended = () => events.filter((e) => e === 'soluna:session-ended').length;
+const timedId = await useDevice.getState().addBook({ title: 'Announced', author: 'Nobody' });
+events.length = 0;
+await useDevice.getState().start(timedId);
+check('starting a session does not announce its end', ended() === 0);
+await useDevice.getState().finish();
+check('finishing a reader session announces it, once', ended() === 1, String(ended()));
+
+events.length = 0;
+await useLibrary.getState().recordSession({
+  bookId: 'lib1', start: Date.now() - 60_000, end: Date.now(), ms: 60_000, words: 200,
+});
+check('so does a session read in the app', ended() === 1, String(ended()));
+await useLibrary.getState().recordSession({
+  bookId: 'lib1', start: Date.now() - 1000, end: Date.now(), ms: 1000, words: 0,
+});
+check('an accidental open does not', ended() === 1, String(ended()));
 
 console.log(fails === 0 ? '\nALL PASS' : `\n${fails} FAILURES`);
 process.exit(fails ? 1 : 0);

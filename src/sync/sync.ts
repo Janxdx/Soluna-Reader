@@ -36,6 +36,7 @@ import { useDevice } from '../store/device';
 import { useRatings } from '../store/ratings';
 import { useSettings } from '../store/settings';
 import { backend, humanError, syncEnabled } from './client';
+import { SESSION_ENDED } from './signal';
 import { validPages } from '../engine/device';
 import { emptyChanges, isEmpty, type Changes, type Cursor } from './backend';
 import {
@@ -737,6 +738,17 @@ export function initSync(): void {
   addEventListener('soluna:changed', () => {
     clearTimeout(timer);
     timer = setTimeout(trigger, 8000);
+  });
+
+  /* A finished session goes out at once. If a run is already in flight it
+     may have collected its rows before this one was written, and `syncNow`
+     would only hand back that run — so wait for it, then go again. */
+  addEventListener(SESSION_ENDED, () => {
+    clearTimeout(timer);
+    void (async () => {
+      if (running) await running;
+      await useSync.getState().syncNow();
+    })();
   });
 
   window.addEventListener('online', trigger);
