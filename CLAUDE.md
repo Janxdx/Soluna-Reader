@@ -864,6 +864,19 @@ position from that migration could be overwritten by an equal-stamped row —
 probably what happened to Meditations. No schema change, so `npm run
 db:local` is not needed.
 
+## Ending a session syncs at once (2026-12-29)
+
+Local writes wait out an 8 s debounce, because progress is saved on every
+page turn. The end of a session does not: `recordSession` and `logManual`
+fire `soluna:session-ended` (`sync/signal.ts`) and `initSync` syncs
+immediately. If a run is already in flight it waits for it and runs again,
+because `syncNow` coalesces and the run in flight may have collected its
+rows before the session was written. This is the sending side only: another
+device that is already open pulls when it comes to the foreground or on the
+five-minute timer.
+
+No schema change, so `npm run db:local` is not needed.
+
 ## Stale branches
 
 `feat/page-scan`, `fix/missing-ratings-table`, `feat/device-sync`,
