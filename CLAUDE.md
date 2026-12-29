@@ -311,6 +311,16 @@ Three points worth not re-deriving:
 
 No schema change, so `npm run db:local` is not needed.
 
+### One pill, however many deploys (2026-12-29)
+
+The pill came up twice in a row when two builds had been missed: it offered
+the one already downloaded, and the check after the reload found the next.
+`applyUpdate()` now asks for a newer build on the tap, waits for it to
+install (10 s at most, and offline it takes what it has) and activates
+`reg.waiting` rather than the worker that was announced, because a
+superseded worker is redundant and ignores `SKIP_WAITING`.
+`tests/pwa-update.test.mts` pins it.
+
 ### The redirect that took the app down
 
 The first cut of the above was deployed and bricked every install that

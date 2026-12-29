@@ -10,6 +10,7 @@
 type Listener = (ready: boolean) => void;
 
 let waiting: ServiceWorker | null = null;
+let registration: ServiceWorkerRegistration | null = null;
 let reloading = false;
 const listeners = new Set<Listener>();
 
@@ -26,11 +27,54 @@ export function onUpdateReady(listener: Listener): () => void {
   return () => listeners.delete(listener);
 }
 
-/** Take the waiting build. Resolves into a reload, so nothing follows it. */
-export function applyUpdate(): void {
-  const sw = waiting;
-  if (!sw || reloading) return;
+/* How long a tap may be held up looking for something newer than what is
+   already here. Past this the build in hand is taken: on a bad connection an
+   update that works beats the newest one. */
+const SETTLE_MS = 10_000;
+
+/** Wait until no build is on its way in, so that the one waiting is the newest. */
+async function settle(reg: ServiceWorkerRegistration): Promise<void> {
+  await reg.update().catch(() => undefined); // offline: take what we have
+  /* `update()` resolves once the newer worker is found, not once it has
+     finished downloading. */
+  const next = reg.installing;
+  if (!next) return;
+  await new Promise<void>((done) => {
+    const look = () => {
+      if (next.state !== 'installing') done();
+    };
+    next.addEventListener('statechange', look);
+    look();
+  });
+}
+
+/** Take the newest build. Ends in a reload, so nothing follows it.
+
+    The pill can be offering a build that has itself been superseded: it was
+    downloaded on Monday, another was deployed on Tuesday, and the app was
+    opened on Wednesday. Taking Monday's reloads the page, whose first check
+    finds Tuesday's and puts the pill straight back up. So the tap asks once
+    more and waits for the answer: one tap, one reload, however many deploys
+    were missed. */
+export async function applyUpdate(): Promise<void> {
+  const offered = waiting;
+  if (!offered || reloading) return;
   reloading = true;
+
+  const reg = registration;
+  if (reg) {
+    await Promise.race([settle(reg), new Promise((done) => setTimeout(done, SETTLE_MS))]);
+  }
+
+  /* Read from the registration, not from what was announced: a newer build
+     makes the offered one redundant, and a redundant worker ignores the
+     message, which would leave the pill on "Updating…" for good. */
+  const sw = reg ? reg.waiting : offered;
+  if (!sw) {
+    // another tab has already activated it; this page only has to catch up
+    window.location.reload();
+    return;
+  }
   /* The reload is driven by controllerchange rather than fired here: post and
      reload together races the swap, and reloading a page the new worker has
      not claimed yet just re-runs the old one. */
@@ -60,6 +104,8 @@ export function registerServiceWorker(): void {
          deploy to look broken. */
       .register('/sw.js', { updateViaCache: 'none' })
       .then((reg) => {
+        registration = reg;
+
         // already waiting from a previous visit
         if (reg.waiting && navigator.serviceWorker.controller) announce(reg.waiting);
 
