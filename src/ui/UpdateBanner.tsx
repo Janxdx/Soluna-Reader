@@ -15,9 +15,10 @@ export function UpdateBanner() {
   return (
     <button
       className="toast update"
+      disabled={taken}
       onClick={() => {
         setTaken(true);
-        applyUpdate();
+        void applyUpdate();
       }}
       aria-live="polite"
     >
